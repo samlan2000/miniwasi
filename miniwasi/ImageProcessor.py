@@ -12,6 +12,9 @@ from spectral.algorithms.resampling import build_fwhm
 from .MiniWASI import MiniWasi
 
 IOP_NAMES = ("a", "a_cdom", "a_nap", "a_phy", "bb", "bb_nap", "bb_phy")
+# quantities with a standard error (output_stderr): the 10 parameters and the sums
+# C_phy = C_0 + ... + C_6 and C_nap = C_x + C_mie
+STDERR_NAMES = ("C_x", "C_mie", "C_y", "C_0", "C_1", "C_2", "C_3", "C_4", "C_5", "C_6", "C_phy", "C_nap")
 UNITS = {**{f"C_{i}": "µg/L" for i in range(7)}, "C_phy": "µg/L", "C_x": "mg/L", "C_mie": "mg/L",
          "C_y": "1/m"}
 
@@ -90,7 +93,7 @@ class ImageProcessor():
 
     Inversion (as in MiniWasi.invert):
     weights, vary, init, bounds, max_iter, tol
-    block_size, n_jobs: pixels are fitted in blocks of block_size, on n_jobs cores (-1 = all, default)
+    block_size, n_jobs: pixels are fitted in blocks of block_size, on n_jobs cores (default 1; -1 = all)
     progress:     tqdm progress bar over the blocks
 
     Output:
@@ -98,13 +101,16 @@ class ImageProcessor():
                   classes, the fit residual and the relative residual are always written; relative
                   residual = residual / mean R_rs over the fitted bands, e.g. keep pixels <= 0.2)
     output_iops:  IOP spectra written as bands ("a", "a_cdom", "a_nap", "a_phy", "bb", "bb_nap", "bb_phy")
+    output_stderr: standard errors written as bands "stderr_<name>", e.g. ["C_phy", "C_x"]; any fitted
+                  parameter, "C_phy" (C_0 + ... + C_6) or "C_nap" (C_x + C_mie). Default: none.
+                  NaN where the quantity is not fitted, on a bound, or no degrees of freedom are left.
 
     Model:
     **model_kwargs: any MiniWasi argument (e.g. T, resampling, bb_phy_spec, s_cdom, sza, vza);
                   the bands are given by the header (or wavelengths / FWHMs above).
-                  sza, vza [deg]: read from the header ("sza", "vza"); the given values are only used if
-                  the header has none (the header always wins; a warning is issued if they differ).
-                  Neither: 30 and 0 deg are used with a warning.
+                  sza, vza [deg]: the given values are used if given (they win over the header, e.g.
+                  sza = vza = 0 for reflectances normalised to zenith sun and nadir view, as POLYMER's);
+                  otherwise read from the header ("sza", "vza"). Neither: 30 and 0 deg with a warning.
     model:        optional MiniWasi object to use instead of creating one (skips resampling the
                   SIOPs, e.g. for many images with the same bands). Its wavelengths must match the
                   image; only T, sza and vza may then be given, and are set on the model.
@@ -112,7 +118,7 @@ class ImageProcessor():
 
     def __init__(self, img_path, out_path, *, wavelengths=None, FWHMs=None, weights=None, vary=None, init=None, bounds=None,
                  max_iter=200, tol=1e-12, block_size=2000, n_jobs=1, progress=True,
-                 output_wcs=None, output_iops=None, model=None, **model_kwargs):
+                 output_wcs=None, output_iops=None, output_stderr=None, model=None, **model_kwargs):
         check_model_kwargs(model_kwargs, "ImageProcessor", model)
         self.img_path = img_path
         self.wavelengths_in, self.FWHMs_in = wavelengths, FWHMs
@@ -128,6 +134,10 @@ class ImageProcessor():
         unknown = set(self.output_iops) - set(IOP_NAMES)
         if unknown:
             raise ValueError(f"Unknown output_iops: {sorted(unknown)}")
+        self.output_stderr = list(dict.fromkeys(output_stderr or []))          # given order, no repeats
+        unknown = set(self.output_stderr) - set(STDERR_NAMES)
+        if unknown:
+            raise ValueError(f"Unknown output_stderr: {sorted(unknown)}; options: {list(STDERR_NAMES)}")
         # None means "not given" (header / model value is used)
         self.model_kwargs = {k: v for k, v in model_kwargs.items() if not (k in CONDITIONS and v is None)}
         self.sza = self.model_kwargs.pop("sza", None)
@@ -152,22 +162,24 @@ class ImageProcessor():
         header = envi.read_envi_header(hdr_path)
         wavelengths, FWHMs, self.band_source = resolve_bands(header, self.wavelengths_in, self.FWHMs_in,
                                                              self.img_path)
-        # geometry [deg]: ENVI header ("sza = 31" or "sza = {31}"), else given value, else default
+        # geometry [deg]: given value, else ENVI header ("sza = 31" or "sza = {31}"), else default.
+        # Given values win, e.g. sza = vza = 0 for reflectances normalised to zenith sun and nadir view.
         self.defaulted = []                 # angles for which the default was used
         self.angles = angles = {}
         self.angle_source = {}
         for key, given, default in (("sza", self.sza, 30.0), ("vza", self.vza, 0.0)):
+            in_header = None
             if key in header:
                 value = header[key][0] if isinstance(header[key], list) else header[key]
-                angles[key] = float(value.strip("{} "))
-                self.angle_source[key] = "header"
-                if given is not None and not np.isclose(float(given), angles[key]):
-                    self.angle_source[key] = "header (given values differ)"
-                    warnings.warn(f"{self.img_path}: the given {key} ({float(given):g} deg) differs from the header "
-                                  f"({angles[key]:g} deg); the header is used.")
-            elif given is not None:
+                in_header = float(value.strip("{} "))
+            if given is not None:
                 angles[key] = float(given)
-                self.angle_source[key] = "argument"
+                self.angle_source[key] = ("argument (header differs)"
+                                          if in_header is not None and not np.isclose(in_header, angles[key])
+                                          else "argument")
+            elif in_header is not None:
+                angles[key] = in_header
+                self.angle_source[key] = "header"
             else:
                 angles[key] = default
                 self.angle_source[key] = "default"
@@ -194,9 +206,10 @@ class ImageProcessor():
                                  f"wavelengths {wavelengths} ({self.img_path}).")
             self.model.set_conditions(sza=sza, vza=vza, T=self.model_kwargs.get("T"))
 
-        # fitted concentrations + C_phy + one spectrum per IOP + residual + relative residual
+        # fitted concentrations + C_phy + standard errors (output_stderr) + one spectrum per IOP
+        # + residual + relative residual
         n_wcs = len(self.output_wcs)
-        n_scalar = n_wcs + 1
+        n_scalar = n_wcs + 1 + len(self.output_stderr)
         self.n_bands_out = n_scalar + len(self.output_iops) * len(wavelengths) + 2
 
         # -------------------------------------------------
@@ -232,6 +245,9 @@ class ImageProcessor():
                 out_valid[:, k] = self.fit["params"][name]
             # total phytoplankton: sum of all classes (fixed ones at their init value)
             out_valid[:, n_wcs] = sum(self.fit["params"][f"C_{i}"] for i in range(7))
+            # standard errors (NaN: not fitted, on a bound, or no degrees of freedom left)
+            for k, name in enumerate(self.output_stderr):
+                out_valid[:, n_wcs + 1 + k] = self.fit["stderr"].get(name, np.nan)
             if self.output_iops:
                 # forward() with the fitted concentrations sets the IOPs, shape (n_valid, L)
                 self.model.forward(**self.fit["params"])
@@ -253,7 +269,8 @@ class ImageProcessor():
         out_hdr["bands"] = self.n_bands_out
         out_hdr["interleave"] = "bsq"
         out_hdr["data type"] = 4  # float32
-        out_hdr["band names"] = self.output_wcs + ["C_phy"] + expanded_iop_names + ["residual", "relative_residual"]
+        out_hdr["band names"] = (self.output_wcs + ["C_phy"] + [f"stderr_{name}" for name in self.output_stderr]
+                                 + expanded_iop_names + ["residual", "relative_residual"])
         # scalars and residuals get dummy wavelengths
         out_hdr["wavelength"] = [0] * n_scalar + wavelengths.tolist() * len(self.output_iops) + [0, 0]
         out_hdr.pop("fwhm", None)

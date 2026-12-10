@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "miniwasi"
-version = "0.6.0"
+version = "0.6.1"
 description = "Vectorised WASI-type bio-optical model with batched Levenberg-Marquardt inversion for Rrs spectra and ENVI images"
 readme = "README.md"
 requires-python = ">=3.9"
 authors = [{ name = "Samuel Landolt" }]
-license = "MIT"                       # code; the data in miniwasi/data keep their own terms
-license-files = ["LICENSE", "miniwasi/data/LICENSE_DATA.txt"]
+license = "MIT AND Apache-2.0"        # code: MIT; WASI data files in miniwasi/data: Apache-2.0
+license-files = ["LICENSE", "miniwasi/data/LICENSE_DATA.txt", "miniwasi/data/LICENSE-APACHE-2.0.txt"]
 dependencies = [
     "numpy",
     "pandas",

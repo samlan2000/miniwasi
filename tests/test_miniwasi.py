@@ -59,6 +59,16 @@ def test_jacobian_matches_finite_differences(model):
         np.testing.assert_allclose(J[..., k], (up - down) / (2 * h), rtol=1e-5, atol=1e-10)
 
 
+def test_jacobian_matches_finite_differences_other_Q():
+    """Q enters R_rs = xi * r / (1 - 0.54 Q r) and must also enter the Jacobian (not a fixed 2.7)."""
+    m = MiniWasi(wavelengths=WL, FWHMs=np.full(WL.size, 5.0), sza=35, vza=12, Q=3.14)
+    test_jacobian_matches_finite_differences(m)
+    true = {"C_x": 2.0, "C_y": 0.4, "C_3": 3.0}
+    r = m.invert(m.forward(**true), vary=VARY, init=INIT, progress=False)
+    for k, v in true.items():
+        assert abs(r["params"][k] - v) < 1e-6 * max(1, v)
+
+
 VARY = {"C_x": True, "C_y": True, "C_3": True}
 INIT = {"C_0": 0, "C_x": 0.5, "C_y": 0.3, "C_3": 5}
 
@@ -99,9 +109,9 @@ def test_image_processor(tmp_path, model):
                     metadata=meta, force=True)
     # sza/vza/T must match the fixture model for the truth to be recovered
     p = ImageProcessor(str(tmp_path / "in.bsq"), str(tmp_path / "out.bsq"), vary=VARY, init=INIT,
-                       output_wcs=["C_x", "C_y", "C_3"], output_iops=["a_phy"], n_jobs=1, T=14)
+                       output_wcs=["C_x", "C_y", "C_3"], output_iops=["a_phy"], output_stderr=["C_phy", "C_nap", "C_y"], n_jobs=1, T=14)
     res = p.run()
-    assert res.shape == (3, 4, 3 + 1 + WL.size + 2)       # C_3, C_x, C_y, C_phy, a_phy, residual, relative residual
+    assert res.shape == (3, 4, 3 + 1 + 3 + WL.size + 2)   # C_3, C_x, C_y, C_phy, 3 stderr, a_phy, residual, relative residual
     np.testing.assert_allclose(res[..., -1], res[..., -2] / cube.mean(axis=2), rtol=1e-5)   # weights=None: all bands
     assert np.all(np.isnan(res[0, 0])) and not p.valid[0, 0]        # no valid input: NaN
     np.testing.assert_allclose(res[..., 0].ravel()[1:], P["C_3"][1:], rtol=1e-4)   # bands sorted: C_3, C_x, C_y
@@ -109,18 +119,34 @@ def test_image_processor(tmp_path, model):
     np.testing.assert_allclose(res[..., 3], res[..., 0], rtol=1e-6)
     assert (tmp_path / "out.bsq").exists()
     hdr = envi.read_envi_header(str(tmp_path / "out.hdr"))
-    assert hdr["band names"][:4] == ["C_3", "C_x", "C_y", "C_phy"]
+    assert hdr["band names"][:7] == ["C_3", "C_x", "C_y", "C_phy", "stderr_C_phy", "stderr_C_nap", "stderr_C_y"]
+    # stderr bands = the invert() standard errors of the valid pixels (C_mie not fitted: C_nap = C_x)
+    np.testing.assert_allclose(res[..., 4].ravel()[p.valid.ravel()], p.fit["stderr"]["C_phy"], rtol=1e-5)
+    np.testing.assert_allclose(res[..., 5].ravel()[p.valid.ravel()], p.fit["stderr"]["C_x"], rtol=1e-5, equal_nan=True)
     assert hdr["siop resampling"] == p.model.resampling
 
     # reusing a model gives the same result (no SIOP reload); geometry comes from the header
     shared = MiniWasi(wavelengths=WL, FWHMs=np.full(WL.size, 5.0), sza=10, vza=40, T=14)
     p2 = ImageProcessor(str(tmp_path / "in.bsq"), str(tmp_path / "out2.bsq"), vary=VARY, init=INIT,
-                        output_wcs=["C_x", "C_y", "C_3"], output_iops=["a_phy"], n_jobs=1, model=shared)
+                        output_wcs=["C_x", "C_y", "C_3"], output_iops=["a_phy"], output_stderr=["C_phy", "C_nap", "C_y"],
+                        n_jobs=1, model=shared)
     np.testing.assert_allclose(p2.run(), res, rtol=1e-6, atol=1e-12)
     assert p2.model is shared and np.isclose(np.degrees(shared.sza), 35)
 
     with pytest.raises(ValueError):          # other SIOP settings belong to the model
         ImageProcessor("x.bsq", "y.bsq", model=shared, T=14, s_cdom=0.02)
+    with pytest.raises(ValueError, match="Unknown output_stderr"):
+        ImageProcessor("x.bsq", "y.bsq", output_stderr=["C_tot"])
+    # only the requested stderr bands, in the given order; default: none
+    p5 = ImageProcessor(str(tmp_path / "in.bsq"), str(tmp_path / "out5.bsq"), vary=VARY, init=INIT, n_jobs=1, progress=False,
+                        T=14, output_wcs=["C_x"], output_stderr=["C_x", "C_phy"])
+    r5 = p5.run()
+    names5 = envi.read_envi_header(str(tmp_path / "out5.hdr"))["band names"]
+    assert names5 == ["C_x", "C_phy", "stderr_C_x", "stderr_C_phy", "residual", "relative_residual"]
+    np.testing.assert_allclose(r5[..., 2].ravel()[p5.valid.ravel()], p5.fit["stderr"]["C_x"], rtol=1e-5, equal_nan=True)
+    p6 = ImageProcessor(str(tmp_path / "in.bsq"), str(tmp_path / "out6.bsq"), vary=VARY, init=INIT, n_jobs=1, progress=False,
+                        T=14, output_wcs=["C_x"])
+    assert p6.run().shape[-1] == 4                                   # C_x, C_phy, residual, relative residual
     with pytest.raises(TypeError, match="unknown argument"):       # typo: not a MiniWasi argument
         ImageProcessor("x.bsq", "y.bsq", bound={"C_x": (0, 5)})
     with pytest.raises(TypeError):                                 # keyword-only after out_path
@@ -235,16 +261,19 @@ def test_resampling_wasi():
                 dy = abs(wl[i] - wl[i - 1]) if i > 0 else abs(wl[1] - wl[0])
                 yy += y[i] * 1.0025 / s / np.sqrt(2 * np.pi) * np.exp(-0.5 * ((wl[i] - c) / s) ** 2) * dy
         expected.append(yy)
-    np.testing.assert_allclose(resampling.resample(resampling.WATER, centres, fwhm), expected, rtol=1e-12)
-    # the old method is still available and close to it
-    old = resampling.resample(resampling.WATER, centres, fwhm, method="bandresampler")
-    np.testing.assert_allclose(old, expected, rtol=0.05)
-    assert MiniWasi(wavelengths=centres, FWHMs=fwhm, resampling="bandresampler").resampling == "bandresampler"
+    np.testing.assert_allclose(resampling.resample(resampling.WATER, centres, fwhm, method="wasi"), expected,
+                               rtol=1e-12)
+    # the default (bandresampler, as earlier miniwasi versions) is close to it
+    default = resampling.resample(resampling.WATER, centres, fwhm)
+    np.testing.assert_array_equal(default, resampling.resample(resampling.WATER, centres, fwhm, method="bandresampler"))
+    np.testing.assert_allclose(default, expected, rtol=0.05)
+    assert MiniWasi(wavelengths=centres, FWHMs=fwhm).resampling == "bandresampler"
+    assert MiniWasi(wavelengths=centres, FWHMs=fwhm, resampling="wasi").resampling == "wasi"
     with pytest.raises(ValueError):
         resampling.resample(resampling.WATER, centres, fwhm, method="boxcar")
     # window not covered by the file: NaN (phytoplankton: 0 outside the file instead)
-    assert np.isnan(resampling.resample(resampling.BB_PHY_NORM, [352.0], [10.0]))
-    assert np.isfinite(resampling.resample_phyto(np.array([352.0, 900.0]), 10.0)).all()
+    assert np.isnan(resampling.resample(resampling.BB_PHY_NORM, [352.0], [10.0], method="wasi"))
+    assert np.isfinite(resampling.resample_phyto(np.array([352.0, 900.0]), 10.0, method="wasi")).all()
 
 
 # ---- comparison with WASI7 ------------------------------------------------------------------------
@@ -307,15 +336,15 @@ def test_geometry_header_argument_default(tmp_path):
     (tmp_path / "a.hdr").write_text(hdr_txt)
     p = ImageProcessor(img, str(tmp_path / "a_out.bsq"), **kw); p.run()
     assert p.angles == {"sza": 31.0, "vza": 47.0}
-    # the header wins over given values (warning if they differ, none if they agree)
-    with pytest.warns(UserWarning, match="differs from the header"):
-        p = ImageProcessor(img, str(tmp_path / "a_out.bsq"), sza=20, vza=5, **kw); p.run()
-    assert p.angles == {"sza": 31.0, "vza": 47.0}
-    assert p.angle_source == {"sza": "header (given values differ)", "vza": "header (given values differ)"}
+    # given values win over the header (no warning; noted if they differ)
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        p = ImageProcessor(img, str(tmp_path / "a_out.bsq"), sza=31, vza=47, **kw); p.run()
-    assert p.angle_source == {"sza": "header", "vza": "header"}
+        p = ImageProcessor(img, str(tmp_path / "a_out.bsq"), sza=0, vza=0, **kw); p.run()
+    assert p.angles == {"sza": 0.0, "vza": 0.0}
+    assert p.angle_source == {"sza": "argument (header differs)", "vza": "argument (header differs)"}
+    assert float(envi.read_envi_header(str(tmp_path / "a_out.hdr"))["sza"][0]) == 0
+    p = ImageProcessor(img, str(tmp_path / "a_out.bsq"), sza=31, vza=47, **kw); p.run()
+    assert p.angle_source == {"sza": "argument", "vza": "argument"}
     # header without angles: the given values are used
     img_c = _write_image(tmp_path / "c", {})
     p = ImageProcessor(img_c, str(tmp_path / "c_out.bsq"), sza=20, vza=5, **kw); p.run()
@@ -406,11 +435,11 @@ def test_batch_geometry(tmp_path):
     assert (s.loc["without_angles", "sza"], s.loc["without_angles", "vza"]) == (50, 20)
     assert s.loc["with_angles", "sza"] == 35
     assert s.loc["without_angles", "input_notes"] == "sza=argument vza=argument"
-    # a number for all images: only used where the header has no angles; the header wins elsewhere
-    BatchImageProcessor(str(tmp_path / "in"), str(tmp_path / "out3"), **kw, n_workers=1, sza=50, vza=20).run()
+    # a number for all images: used for all images, also where the header has angles (given values win)
+    BatchImageProcessor(str(tmp_path / "in"), str(tmp_path / "out3"), **kw, n_workers=1, sza=0, vza=0).run()
     s = pd.read_csv(tmp_path / "out3" / "batch_summary.csv").set_index("image")
-    assert (s.loc["with_angles", "sza"], s.loc["without_angles", "sza"]) == (35, 50)
-    assert s.loc["with_angles", "input_notes"] == "sza=header_differs_from_given vza=header_differs_from_given"
+    assert (s.loc["with_angles", "sza"], s.loc["without_angles", "sza"]) == (0, 0)
+    assert s.loc["with_angles", "input_notes"] == "sza=argument_header_differs vza=argument_header_differs"
     # a summary with other columns (older miniwasi) is kept under a new name, not appended to
     (tmp_path / "out2" / "batch_summary.csv").write_text("image,valid_pixels\nx,1\n")
     BatchImageProcessor(str(tmp_path / "in"), str(tmp_path / "out2"), **kw, n_workers=1,
@@ -452,3 +481,38 @@ def test_bil_bip_input(tmp_path, model):
     b2 = BatchImageProcessor(str(tmp_path), str(tmp_path / "batch2"), images=["in_bil", "in_bip.bip"])
     assert [os.path.basename(x) for x in b2._pending_images()] == ["in_bil.bil", "in_bip.bip"]
 
+
+
+# ---- standard errors of sums (C_phy, C_nap) ---------------------------------------------------------
+def test_stderr_sums(model):
+    """stderr of C_phy = C_0 + ... + C_6 and C_nap = C_x + C_mie from the full covariance s^2 (J^T W J)^-1."""
+    rng = np.random.default_rng(3)
+    truth = dict(C_x=1.2, C_mie=0.6, C_y=0.2, C_3=4.0, C_5=2.0)
+    y = model.forward(**truth) * (1 + rng.normal(0, 0.01, WL.size))           # noisy: cost > 0
+    free = ["C_x", "C_mie", "C_y", "C_3", "C_5"]
+    fit = model.invert(y, vary={n: True for n in free}, init={**truth, "C_3": 5, "C_5": 5}, progress=False)
+    assert all(0 < fit["params"][n] < 50 for n in free)                       # no parameter on a bound
+    # independent computation at the solution
+    r = model.forward(**fit["params"]) - y
+    J = model.jacobian(free)                                                   # (L, P)
+    cov = np.sum(r ** 2) / (WL.size - len(free)) * np.linalg.inv(J.T @ J)
+    se = lambda idx: np.sqrt(cov[np.ix_(idx, idx)].sum())
+    np.testing.assert_allclose(fit["stderr"]["C_phy"], se([3, 4]), rtol=1e-4)
+    np.testing.assert_allclose(fit["stderr"]["C_nap"], se([0, 1]), rtol=1e-4)
+    np.testing.assert_allclose(fit["stderr"]["C_3"], se([3]), rtol=1e-4)
+    # trade-off between the classes: the sum is better constrained than independent classes suggest
+    assert fit["stderr"]["C_phy"] < np.hypot(fit["stderr"]["C_3"], fit["stderr"]["C_5"])
+
+    # one fitted member: the sum's error equals that member's; C_mie fixed -> C_nap = C_x
+    f1 = model.invert(y, vary={"C_x": True, "C_y": True, "C_3": True}, init={**truth, "C_5": 2.0}, progress=False)
+    assert np.isclose(f1["stderr"]["C_phy"], f1["stderr"]["C_3"]) and np.isclose(f1["stderr"]["C_nap"], f1["stderr"]["C_x"])
+    # no fitted phytoplankton class: NaN
+    f2 = model.invert(y, vary={"C_x": True, "C_y": True}, init=truth, progress=False)
+    assert np.isnan(f2["stderr"]["C_phy"]) and np.isfinite(f2["stderr"]["C_nap"])
+    # no degrees of freedom left (3 fitted bands, 3 free parameters): all NaN
+    w = np.zeros(WL.size); w[[5, 20, 40]] = 1
+    f3 = model.invert(y, weights=w, vary={"C_x": True, "C_y": True, "C_3": True}, init=truth, progress=False)
+    assert all(np.isnan(v) for v in f3["stderr"].values())
+    # many spectra: same values as one by one
+    fN = model.invert(np.vstack([y, y]), vary={n: True for n in free}, init={**truth, "C_3": 5, "C_5": 5}, progress=False)
+    np.testing.assert_allclose(fN["stderr"]["C_phy"], fit["stderr"]["C_phy"], rtol=1e-8)

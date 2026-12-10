@@ -21,11 +21,11 @@ out_dir = HERE / "output"
 out_path = str(out_dir / Path(img).name)
 out_path_figure = out_path.replace(".bsq", ".png")
 
-# The guard is needed on Windows if run on multiple cores (n_jobs != 1)
+# The guard is needed on Windows if run on multiple cores (n_jobs != 1, e.g. n_jobs=-1 for all cores):
 # the parallel inversion starts worker processes
 # that import this script again.
 if __name__ == "__main__":
     out_dir.mkdir(exist_ok=True)
-    processor = ImageProcessor(img, out_path, **PROCESSOR_KWARGS) # runs on all available cores by default
+    processor = ImageProcessor(img, out_path, **PROCESSOR_KWARGS) # one core by default (n_jobs=1)
     processor.run()
     processor.plot_results(out_path=out_path_figure)

@@ -43,7 +43,8 @@ class MiniWasi():
         self._sigma_Lu_setting = sigma_Lu
 
         # SIOPs and water data from the WASI7 files in miniwasi/data (see resampling.py),
-        # resampled to the sensor bands
+        # resampled to the sensor bands; resampling="bandresampler" (default, mirrors earlier
+        # miniwasi versions) or "wasi" (Gaussian band response as in WASI)
         # Normalized CDOM absorption (1 at 440 nm): file (Gaussian model) or exponential
         method = self.resampling
         self.a_norm_y = (_siop.resample(_siop.CDOM_NORM, self.wavelengths, FWHMs, method=method)
@@ -245,8 +246,8 @@ class MiniWasi():
         wb = self.wb
         r = self.r_rs_below
 
-        # R_rs = xi * r / (1 - 2.7 r)
-        dRrs_dr = self.xi / (1 - 0.54*5*r)**2
+        # R_rs = xi * r / (1 - 0.54 Q r)   (0.54 Q = 2.7 for the default Q = 5)
+        dRrs_dr = self.xi / (1 - 0.54*self.Q*r)**2
         # r = f_rs_geometry * f_rs_poly(wb) * wb
         df_rs_poly_dwb = 4.6659 - 2*7.8387 * wb + 3*5.4571 * wb**2
         dr_dwb = self.f_rs_geometry * (self.f_rs_poly + wb * df_rs_poly_dwb)
@@ -282,8 +283,12 @@ class MiniWasi():
         Returns a dict (floats for one spectrum, arrays of shape (N,) for many):
             result['params']   {name: value} for all 10 parameters (fixed ones at init),
                                so model.forward(**result['params']) gives the fitted IOPs/Rrs
-            result['stderr']   {name: standard error} for the fitted parameters
-                               (NaN if the parameter ended on a bound)
+            result['stderr']   {name: standard error} for the fitted parameters (NaN if the
+                               parameter ended on a bound), and for the sums 'C_phy'
+                               (C_0 + ... + C_6) and 'C_nap' (C_x + C_mie), from the full
+                               covariance (fixed members and members on a bound count as
+                               known; NaN if none is fitted and off its bound). All NaN if
+                               no degrees of freedom are left (fitted bands <= free parameters).
             result['residual'] sqrt(mean over all bands of (w/mean(w)) * (R_rs_model - R_rs)^2),
                                the same definition as the residual band of ImageProcessor
             result['success']  True if converged within max_iter
@@ -394,7 +399,8 @@ class MiniWasi():
         params = {name: params[name] for name in param_names}
         result = {
             'params': params,
-            'stderr': {name: stderr[:, k] for k, name in enumerate(free)},
+            'stderr': {**{name: stderr[:, k] for k, name in enumerate(free)},
+                       'C_phy': stderr[:, -2], 'C_nap': stderr[:, -1]},
             'residual': np.sqrt(cost / L),
             'success': success,
             'n_iter': n_iter,
@@ -475,7 +481,7 @@ class MiniWasi():
             active[rows[converged]] = False
             active[rows[mu[rows] > 1e10]] = False   # no further decrease possible: at the minimum
 
-        stderr = self._standard_errors(values, J, cost, weights, lower, upper)
+        stderr = self._standard_errors(values, J, cost, weights, lower, upper, free)
         success = ~active
 
         # spectra that failed numerically: NaN instead of an error for the whole block
@@ -512,13 +518,17 @@ class MiniWasi():
 
 
     @staticmethod
-    def _standard_errors(values, J, cost, weights, lower, upper):
+    def _standard_errors(values, J, cost, weights, lower, upper, free):
         """
-        Standard errors from the covariance s^2 (J^T W J)^-1 with
+        Standard errors from the covariance Cov = s^2 (J^T W J)^-1 with
         s^2 = cost / (number of fitted bands - number of parameters not on a bound).
-        NaN for parameters that ended on a bound.
+        Returns an array (N, P + 2): one column per fitted parameter (NaN if it ended on a bound),
+        then the sums C_phy = C_0 + ... + C_6 and C_nap = C_x + C_mie, with
+        var(sum) = 1^T Cov 1 over the fitted members of the sum that are not on a bound
+        (members held fixed or on a bound count as known). NaN if no member is fitted and off
+        its bound, and everywhere if no degrees of freedom are left.
         """
-        p = values.shape[1]
+        n, p = values.shape
         on_bound = (values <= lower) | (values >= upper)
         free_mask = (~on_bound).astype(float)
         with np.errstate(all="ignore"):
@@ -527,18 +537,25 @@ class MiniWasi():
         dof = len(weights) - np.sum(~on_bound, axis=1)
         s2 = np.where(dof > 0, cost / np.maximum(dof, 1), np.nan)
         # pinv raises "SVD did not converge" for non-finite matrices: only invert finite ones
-        diag = np.full((len(H), p), np.nan)
+        Hinv = np.full((n, p, p), np.nan)
         ok = np.all(np.isfinite(H), axis=(1, 2))
         if ok.any():
             try:
-                diag[ok] = np.einsum('npp->np', np.linalg.pinv(H[ok]))
+                Hinv[ok] = np.linalg.pinv(H[ok])
             except np.linalg.LinAlgError:
                 for i in np.flatnonzero(ok):
                     try:
-                        diag[i] = np.diag(np.linalg.pinv(H[i]))
+                        Hinv[i] = np.linalg.pinv(H[i])
                     except np.linalg.LinAlgError:
                         pass
+        cov = Hinv * s2[:, None, None]
         with np.errstate(invalid="ignore"):
-            stderr = np.sqrt(diag * s2[:, None])
+            stderr = np.sqrt(np.einsum('npp->np', cov))
         stderr[on_bound] = np.nan
-        return stderr
+        sums = []
+        for members in (["C_0", "C_1", "C_2", "C_3", "C_4", "C_5", "C_6"], ["C_x", "C_mie"]):
+            m = np.array([name in members for name in free], dtype=float)[None, :] * free_mask   # (N, P)
+            with np.errstate(invalid="ignore"):
+                se = np.sqrt(np.einsum('np,npq,nq->n', m, cov, m))
+            sums.append(np.where(m.sum(axis=1) > 0, se, np.nan))
+        return np.column_stack([stderr] + sums)

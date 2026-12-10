@@ -1,27 +1,33 @@
 Data files in miniwasi/data
 ===========================
 
-The MIT license of miniwasi (file LICENSE in the repository root) covers the code only. It does
-not cover the spectra in this folder, which keep the terms of their original sources:
+The MIT License of miniwasi (file LICENSE in the repository root) covers the code. The spectra in
+this folder are distributed under the following terms:
 
-WASI7 database files
+WASI database files
     WATER.A, daWdT.txt, PHYTO.A, CRYPTO.A, CYANO_PE.A, DIA.A, DINOFLAGELLATES.A,
     DINOFLAGELLATES_GSANQUINEUM.A, GREEN_ALGAE.A, Phyto.bN, Y_Gauss.aN,
-    and the WASI7 forward spectra in tests/ (*.FWD)
+    and the WASI 7 forward spectra in tests/ (*.FWD)
 
-    (c) Peter Gege, DLR Remote Sensing Technology Institute, Oberpfaffenhofen, Germany.
-    Taken unchanged from the database of the Water Colour Simulator WASI 7 and redistributed
-    under the WASI7 terms:
-      - free of charge, no warranty, no user support;
-      - commercial distribution is not allowed;
-      - commercial use is not allowed unless an agreement with the author is made;
-      - publication of results obtained with these data requires to quote the use of WASI,
-        cite a recent publication about WASI, and inform Peter Gege.
+    Copyright (c) Peter Gege, DLR Remote Sensing Technology Institute, Oberpfaffenhofen, Germany.
+
+    Taken unchanged from the database of the Water Colour Simulator WASI (version 7) and
+    redistributed with the permission of the author under the Apache License, Version 2.0
+    (file LICENSE-APACHE-2.0.txt in this folder, or http://www.apache.org/licenses/LICENSE-2.0).
+    Unless required by applicable law or agreed to in writing, these files are distributed on an
+    "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+
     The original sources of each spectrum (e.g. Pope & Fry 1997 for pure water absorption) are
     given in the file headers.
 
-    Reference: Gege, P. (2021). The Water Colour Simulator WASI. User manual for WASI version 6.
-    DLR internal report IB 564-02/2021.
+    Some of these files were part of the original version of WASI, others were added later.
+    When using them, please cite both WASI publications:
+      Gege, P. (2004). The water colour simulator WASI: an integrating software tool for analysis
+        and simulation of optical in situ spectra. Computers & Geosciences 30, 523-532.
+        https://doi.org/10.1016/j.cageo.2004.03.005
+      Gege, P. (2014). WASI-2D: A software tool for regionally optimized analysis of imaging
+        spectrometer data from deep and shallow waters. Computers & Geosciences 62, 208-215.
+        https://doi.org/10.1016/j.cageo.2013.07.022
 
 CYANO_PC.A
     Specific absorption of PC-pigmented cyanobacteria (Microcystis aeruginosa) from

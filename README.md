@@ -18,6 +18,9 @@ Dependencies: numpy, pandas, spectral, matplotlib, joblib, tqdm.
 
 ## Use
 
+All arguments and outputs of `MiniWasi`, `ImageProcessor` and `BatchImageProcessor` are described in
+their docstrings (e.g. `help(ImageProcessor)`).
+
 ### Model: forward and inversion of spectra
 
 ```python
@@ -69,16 +72,18 @@ The input is an ENVI image of R_rs [1/sr] (BSQ, BIL or BIP); the output is alway
 widths are read from the header (`wavelength`, `fwhm`); for headers without them they can be given as
 `ImageProcessor(..., wavelengths=..., FWHMs=...)` (`FWHMs` may be one number). The header always wins
 (a warning is issued if the given values differ); without any `fwhm`, half the distance to the
-neighbouring bands is used, with a warning. The sun zenith and viewing angle are read from `sza` and `vza` in the header in the same way
-(`ImageProcessor(..., sza=..., vza=...)` is only used for headers without them), and are otherwise
-set to 30 and 0 deg with a warning. Pixels with NaN, -9999 or all zeros are skipped. The output image has one
+neighbouring bands is used, with a warning. The sun zenith and viewing angle given as `ImageProcessor(..., sza=..., vza=...)`
+win over `sza` and `vza` in the header (e.g. `sza=0, vza=0` for reflectances normalised to zenith sun and nadir view, such as
+POLYMER's); without given values they are read from the header, and are otherwise set to 30 and 0 deg with a warning. Pixels with NaN, -9999 or all zeros are skipped. The output image has one
 band per fitted concentration, `C_phy` (sum of all phytoplankton classes), the fit residual and the relative residual
 (residual / mean R_rs over the fitted bands; e.g. keep pixels with values <= 0.2),
 and the angles and processing information in its header.
 
 `ImageProcessor` takes the `MiniWasi.invert` arguments (`weights`, `vary`, `init`, `bounds`,
-`max_iter`, `tol`, `block_size`, `n_jobs` (default: all cores), `progress`), the output options
-(`output_wcs`, `output_iops`) and, as further keyword arguments, any `MiniWasi` argument (`T`,
+`max_iter`, `tol`, `block_size`, `n_jobs` (default 1; -1 = all cores), `progress`), the output options
+(`output_wcs`, `output_iops`, `output_stderr`: standard errors from the fit covariance written as bands
+`stderr_<name>`, e.g. `output_stderr=["C_phy", "C_x"]`; any fitted parameter, `C_phy` or `C_nap` = `C_x` + `C_mie`;
+NaN where not fitted, on a bound or without degrees of freedom) and, as further keyword arguments, any `MiniWasi` argument (`T`,
 `resampling`, `bb_phy_spec`, `sza`, `vza`, ...). Unknown names
 raise an error. To skip resampling the SIOPs, an existing model can be passed with `model=...`
 (its wavelengths must match the image; only `T`, `sza` and `vza` can then be given).
@@ -93,6 +98,7 @@ if __name__ == "__main__":
         "images", "fitted",
         weights=w, vary=..., init=..., output_wcs=[...],   # as ImageProcessor
         T=12,                               # any MiniWasi argument; T, sza, vza: also {image: value}
+        sza=0, vza=0,                       # e.g. for POLYMER R_rs (normalised to zenith sun and nadir view)
         n_workers=8, chunk=25,
     ).run()
 ```
@@ -129,26 +135,31 @@ pytest tests
 
 ## Credits
 
-SIOPs and water data: original WASI7 database files in `miniwasi/data` (Gege (2021), The Water
-Colour Simulator WASI, user manual for version 6; sources in the file headers), plus CYANO_PC
-(Wojtasiewicz 2016). The file list and the order of the phytoplankton classes C_0 ... C_6 are in
-`miniwasi/resampling.py`.
+SIOPs and water data: original database files of the Water Colour Simulator WASI by Peter Gege
+(DLR) in `miniwasi/data` (sources of the individual spectra in the file headers), plus CYANO_PC
+(Wojtasiewicz 2016). If you use miniwasi, please cite both WASI publications:
 
-The data files are resampled to the sensor bands as in WASI (Gaussian band response from the
-FWHMs, +- 3 sigma; `resample_Gauss` in WASI 7). `MiniWasi(..., resampling="bandresampler")`
-(or `resampling="bandresampler"` in the image processors) reproduces miniwasi <= 0.3,
-which used `spectral.BandResampler` as in the bio_optics package: König, M., Noel, P.,
-Hondula, K.L., Jamalinia, E., Dai, J., Vaughn, N.R., Asner, G.P. (2023),
-https://doi.org/10.5281/zenodo.10246860. The method is written to the output header
+- Gege, P. (2004). The water colour simulator WASI: an integrating software tool for analysis and
+  simulation of optical in situ spectra. *Computers & Geosciences* 30, 523–532.
+  https://doi.org/10.1016/j.cageo.2004.03.005
+- Gege, P. (2014). WASI-2D: A software tool for regionally optimized analysis of imaging
+  spectrometer data from deep and shallow waters. *Computers & Geosciences* 62, 208–215.
+  https://doi.org/10.1016/j.cageo.2013.07.022
+
+The file list and the order of the phytoplankton classes C_0 ... C_6 are in `miniwasi/resampling.py`.
+
+The data files are resampled to the sensor bands with `spectral.BandResampler`, using the band
+centres and widths (FWHMs). This default (`resampling="bandresampler"`) is kept to mirror earlier miniwasi versions. `MiniWasi(...,
+resampling="wasi")` (or `resampling="wasi"` in the image processors) resamples as WASI does
+(Gaussian band response from the FWHMs, +- 3 sigma; `resample_Gauss` in WASI 7). The method is written to the output header
 (`siop resampling`).
 
 ## License
 
 The code is released under the MIT License (see [`LICENSE`](https://github.com/samlan2000/miniwasi/blob/main/LICENSE)).
 
-The spectra in `miniwasi/data` are not covered by the MIT License: the WASI7 database files are
-(c) Peter Gege (DLR) and are redistributed under the WASI7 terms (free of charge, no commercial
-distribution or use without an agreement with the author; publications must quote WASI, cite a
-WASI publication and inform the author). `CYANO_PC.A` is from Wojtasiewicz (2016). Details in
+The WASI database files in `miniwasi/data` are (c) Peter Gege (DLR) and are distributed with his
+permission under the Apache License, Version 2.0 (see
+[`miniwasi/data/LICENSE-APACHE-2.0.txt`](https://github.com/samlan2000/miniwasi/blob/main/miniwasi/data/LICENSE-APACHE-2.0.txt)).
+`CYANO_PC.A` is from Wojtasiewicz (2016). Details in
 [`miniwasi/data/LICENSE_DATA.txt`](https://github.com/samlan2000/miniwasi/blob/main/miniwasi/data/LICENSE_DATA.txt).
-

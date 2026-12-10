@@ -24,15 +24,17 @@ the model uses exactly the spectra of WASI7:
 WASI files: header lines of any length, then one line per wavelength, "wavelength value"
 separated by tabs or spaces. The source details are in the header of each file.
 
-Resampling to the sensor bands (method=...):
+Resampling to the sensor bands (method=...; default "bandresampler", to mirror earlier miniwasi
+versions):
 
-    "wasi" (default)  as WASI (resample_Gauss in misc.pas of WASI 7): Gaussian band response
+    "wasi"            as WASI (resample_Gauss in misc.pas of WASI 7): Gaussian band response
                       with sigma = FWHM / 2.35, evaluated at the wavelengths of the file within
                       |lambda - centre| < 3 sigma; value = sum of y * 1.0025 / (sigma sqrt(2 pi))
                       * exp(-(lambda - centre)^2 / (2 sigma^2)) * dlambda, dlambda = spacing to the
                       previous wavelength of the file (not renormalised; the amplitude 1.0025
                       compensates for the cut-off at 3 sigma, as in WASI).
-    "bandresampler"   spectral.BandResampler as in the bio_optics package [2] (miniwasi <= 0.3):
+    "bandresampler"   (default) spectral.BandResampler with the band FWHMs, as in all earlier
+                      miniwasi versions:
                       Gaussian weights of the file samples within centre +- FWHM/2 only,
                       renormalised to 1.
 
@@ -42,8 +44,6 @@ phytoplankton spectra are an exception: they only cover part of the range (e.g. 
 380-817 nm), absorption is taken as 0 outside it.
 
 [1] Gege (2021): The Water Colour Simulator WASI. User manual for WASI version 6 (and WASI7 database).
-[2] König et al. (2023): bio_optics python package. https://github.com/CMLandOcean/bio_optics,
-    https://doi.org/10.5281/zenodo.10246860
 """
 
 from pathlib import Path
@@ -92,7 +92,8 @@ def _pad_with_zeros(wl, values, out_min, out_max):
 
     method "bandresampler": the padding reaches the outermost band centres, not the edge of their
     band response (centre +- FWHM/2), so BandResampler averages the edge bands over the covered
-    part (kept so that miniwasi <= 0.3 results are reproduced). Method "wasi" pads to +- 3 sigma.
+    part (kept so that the results of earlier miniwasi versions are reproduced). Method "wasi" pads to
+    +- 3 sigma.
     """
     step = np.median(np.diff(wl))
     lo = np.arange(wl[0] - step, out_min - step, -step)[::-1]
@@ -118,7 +119,7 @@ def _resample_wasi(wl, values, centres, fwhms, zero_outside):
     return out
 
 
-def resample(name, wavelengths, FWHMs=None, zero_outside=False, method="wasi"):
+def resample(name, wavelengths, FWHMs=None, zero_outside=False, method="bandresampler"):
     """
     Spectrum of a data file resampled to the sensor bands.
 
@@ -126,7 +127,7 @@ def resample(name, wavelengths, FWHMs=None, zero_outside=False, method="wasi"):
     :param wavelengths: band centres [nm]
     :param FWHMs: band widths [nm] (scalar or one per band); None: from the band spacing
     :param zero_outside: 0 instead of NaN for bands outside the range of the file
-    :param method: "wasi" (Gaussian as in WASI, default) or "bandresampler" (miniwasi <= 0.3)
+    :param method: "bandresampler" (default, mirrors earlier miniwasi versions) or "wasi" (Gaussian as in WASI)
     :return: array (len(wavelengths),)
     """
     if method not in METHODS:
@@ -143,7 +144,7 @@ def resample(name, wavelengths, FWHMs=None, zero_outside=False, method="wasi"):
     return BandResampler(wl, wavelengths, fwhm1=None, fwhm2=FWHMs)(values)
 
 
-def resample_phyto(wavelengths, FWHMs=None, method="wasi"):
+def resample_phyto(wavelengths, FWHMs=None, method="bandresampler"):
     """Specific absorption of the 7 phytoplankton classes, shape (len(wavelengths), 7), order of PHYTO."""
     return np.column_stack([resample(name, wavelengths, FWHMs, zero_outside=True, method=method)
                             for name in PHYTO])

@@ -7,9 +7,9 @@ images are split into chunks of `chunk` images; within a chunk, one MiniWasi mod
 band setup (wavelengths + FWHMs of the image), so the SIOP files are resampled once per setup
 and chunk, not for every image. Images with different band setups (e.g. OLCI and MSI) can be in
 the same folder; note that `weights` must then fit all of them (or be None).
-Per image only the geometry and the water temperature are updated. Geometry per image: the "sza" / "vza"
-entries of the header, else the sza / vza argument (one value for all images, or a dict
-{image name: value}), else 30 / 0 deg. T can also be one value or a dict per image. The angles used are written to batch_summary.csv (column default_angles:
+Per image only the geometry and the water temperature are updated. Geometry per image: the sza / vza
+argument (one value for all images, or a dict {image name: value}), else the "sza" / "vza" entries of
+the header, else 30 / 0 deg. T can also be one value or a dict per image. The angles used are written to batch_summary.csv (column default_angles:
 angles for which the default was used), and one warning at the end counts these images.
 No plots are made.
 
@@ -46,7 +46,8 @@ ENVI_EXTENSIONS = (".bsq", ".bil", ".bip")      # input images; output is always
 # batch_summary.csv, column input_notes: bands / angles not from the header, or header differing from
 # the given values (angles set to the default are in the column default_angles)
 INPUT_NOTES = {"default": None, "argument": "argument", "band spacing": "band_spacing",
-               "header (given values differ)": "header_differs_from_given"}
+               "header (given values differ)": "header_differs_from_given",
+               "argument (header differs)": "argument_header_differs"}
 T_DEFAULT = inspect.signature(MiniWasi.__init__).parameters["T"].default
 
 
@@ -63,7 +64,7 @@ class BatchImageProcessor():
 
     Inversion and output, as in ImageProcessor:
     weights, vary, init, bounds, max_iter, tol, block_size (default 10 000: lake images in one block),
-    output_wcs, output_iops. Each image is inverted on one core (no n_jobs / progress).
+    output_wcs, output_iops, output_stderr. Each image is inverted on one core (no n_jobs / progress).
 
     Batch:
     images:           optional list of image names or paths (with or without extension); default:
@@ -74,24 +75,24 @@ class BatchImageProcessor():
 
     Model:
     **model_kwargs:   any MiniWasi argument (e.g. T, resampling, bb_phy_spec, sza, vza).
-                      sza, vza [deg]: read from each header; the given values are only used for images
-                      without them in the header (the header always wins): a number = for all these
-                      images, a dict {image name (without extension): value} = per image. Neither:
-                      30 / 0 deg.
+                      sza, vza [deg]: the given values win over the headers: a number = for all
+                      images (e.g. 0 for reflectances normalised to zenith sun and nadir view), a dict
+                      {image name (without extension): value} = per image; images without a given value
+                      use their header. Neither: 30 / 0 deg.
                       T [deg C]: a number for all images or a dict {image name: value}; images not in
                       the dict get the MiniWasi default.
                       All other arguments are applied when the model is created.
     """
 
     def __init__(self, in_dir, out_dir, *, wavelengths=None, FWHMs=None, weights=None, vary=None, init=None, bounds=None,
-                 max_iter=200, tol=1e-12, block_size=10_000, output_wcs=None, output_iops=None,
+                 max_iter=200, tol=1e-12, block_size=10_000, output_wcs=None, output_iops=None, output_stderr=None,
                  images=None, skip_existing=True, n_workers=8, chunk=25, **model_kwargs):
         check_model_kwargs(model_kwargs, "BatchImageProcessor")
         self.in_dir = in_dir
         self.out_dir = out_dir
         self.processor_kwargs = dict(wavelengths=wavelengths, FWHMs=FWHMs, weights=weights, vary=vary, init=init, bounds=bounds,
                                      max_iter=max_iter, tol=tol, block_size=block_size,
-                                     output_wcs=output_wcs, output_iops=output_iops)
+                                     output_wcs=output_wcs, output_iops=output_iops, output_stderr=output_stderr)
         # per-image conditions (number or {image: value}); everything else is fixed in the model
         self.conditions = {k: model_kwargs.pop(k) for k in CONDITIONS if k in model_kwargs}
         self.model_kwargs = model_kwargs
