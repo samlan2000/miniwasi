@@ -9,7 +9,7 @@ the model uses exactly the spectra of WASI7:
                    2013, as distributed with WASI6)
     Phyto.bN       normalized backscattering of phytoplankton (reference 526 nm)
     Y_Gauss.aN     normalized CDOM absorption, Gaussian model of Gege (2000), Lake Constance
-                   (used with MiniWasi(a_norm_y_from_file=True); otherwise exp(-S (l - 440)))
+                   (used with MiniWasi(a_cdom_norm_from_file=True); otherwise exp(-S (l - 440)))
 
     specific absorption of the phytoplankton classes C_0 ... C_6 [m2/mg], in this order:
     0  PHYTO.A                         mean phytoplankton of Lake Constance (Heege)
@@ -27,12 +27,14 @@ separated by tabs or spaces. The source details are in the header of each file.
 Resampling to the sensor bands (method=...; default "bandresampler", to mirror earlier miniwasi
 versions):
 
-    "wasi"            as WASI (resample_Gauss in misc.pas of WASI 7): Gaussian band response
+    "wasi"            as WASI 7 (verified against the spectra resampled by WASI 7 itself, Version 7
+                      of 29 March 2025, to within the 4-digit rounding of its output files; the code
+                      follows resample_Gauss in misc.pas of the public WASI 5.2 source code on GitHub,
+                      which additionally multiplies by 1.0025): Gaussian band response
                       with sigma = FWHM / 2.35, evaluated at the wavelengths of the file within
-                      |lambda - centre| < 3 sigma; value = sum of y * 1.0025 / (sigma sqrt(2 pi))
+                      |lambda - centre| < 3 sigma; value = sum of y / (sigma sqrt(2 pi))
                       * exp(-(lambda - centre)^2 / (2 sigma^2)) * dlambda, dlambda = spacing to the
-                      previous wavelength of the file (not renormalised; the amplitude 1.0025
-                      compensates for the cut-off at 3 sigma, as in WASI).
+                      previous wavelength of the file (not renormalised).
     "bandresampler"   (default) spectral.BandResampler with the band FWHMs, as in all earlier
                       miniwasi versions:
                       Gaussian weights of the file samples within centre +- FWHM/2 only,
@@ -103,7 +105,7 @@ def _pad_with_zeros(wl, values, out_min, out_max):
 
 
 def _resample_wasi(wl, values, centres, fwhms, zero_outside):
-    """Gaussian resampling exactly as WASI (see the module docstring)."""
+    """Gaussian resampling exactly as WASI 7 (see the module docstring)."""
     sigma = fwhms / 2.35
     half = 3 * sigma
     if zero_outside:
@@ -114,7 +116,7 @@ def _resample_wasi(wl, values, centres, fwhms, zero_outside):
         if c - h < wl[0] or c + h > wl[-1]:
             continue                                        # window not covered by the file: NaN
         sel = np.abs(wl - c) < h
-        g = 1.0025 / (s * np.sqrt(2 * np.pi)) * np.exp(-0.5 * ((wl[sel] - c) / s) ** 2)
+        g = 1.0 / (s * np.sqrt(2 * np.pi)) * np.exp(-0.5 * ((wl[sel] - c) / s) ** 2)   # WASI 5.2: 1.0025
         out[k] = np.sum(values[sel] * g * dl[sel])
     return out
 

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "miniwasi"
-version = "0.6.1"
+dynamic = ["version"]              # from miniwasi/__init__.py (__version__)
 description = "Vectorised WASI-type bio-optical model with batched Levenberg-Marquardt inversion for Rrs spectra and ENVI images"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -13,18 +13,20 @@ license = "MIT AND Apache-2.0"        # code: MIT; WASI data files in miniwasi/d
 license-files = ["LICENSE", "miniwasi/data/LICENSE_DATA.txt", "miniwasi/data/LICENSE-APACHE-2.0.txt"]
 dependencies = [
     "numpy",
-    "pandas",
     "spectral",
-    "matplotlib",
     "joblib>=1.4",
     "tqdm",
 ]
 
 [project.optional-dependencies]
-test = ["pytest"]
+plot = ["matplotlib"]              # ImageProcessor.plot_results
+test = ["pytest", "pandas"]
 
 [tool.setuptools]
 packages = ["miniwasi"]
+
+[tool.setuptools.dynamic]
+version = { attr = "miniwasi.__version__" }
 
 [tool.setuptools.package-data]
 miniwasi = ["data/*"]

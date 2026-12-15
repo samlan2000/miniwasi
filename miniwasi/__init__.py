@@ -6,9 +6,10 @@ for many images.
     from miniwasi import MiniWasi, ImageProcessor, BatchImageProcessor
 """
 
+__version__ = "0.7.0"      # single source: pyproject.toml reads it from here
+
 from .MiniWASI import MiniWasi
 from .ImageProcessor import ImageProcessor
 from .BatchImageProcessor import BatchImageProcessor
 
-__version__ = "0.6.1"
 __all__ = ["MiniWasi", "ImageProcessor", "BatchImageProcessor"]

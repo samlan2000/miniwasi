@@ -9,8 +9,9 @@ and chunk, not for every image. Images with different band setups (e.g. OLCI and
 the same folder; note that `weights` must then fit all of them (or be None).
 Per image only the geometry and the water temperature are updated. Geometry per image: the sza / vza
 argument (one value for all images, or a dict {image name: value}), else the "sza" / "vza" entries of
-the header, else 30 / 0 deg. T can also be one value or a dict per image. The angles used are written to batch_summary.csv (column default_angles:
-angles for which the default was used), and one warning at the end counts these images.
+the header, else 30 / 0 deg. T can also be one value or a dict per image. The angles used are written
+to batch_summary.csv (column default_angles: angles for which the default was used), and one warning at
+the end counts these images. Bands: the wavelengths / FWHMs arguments, else the header.
 No plots are made.
 
 Input: ENVI images (.bsq, .bil or .bip, each with its .hdr). Output: always ENVI BSQ,
@@ -21,11 +22,9 @@ appended to, so an interrupted run can be resumed with skip_existing=True.
 On Windows, scripts that use n_workers > 1 need an  if __name__ == "__main__":  guard.
 """
 
-import contextlib
 import csv
 import glob
 import inspect
-import io
 import os
 import time
 import warnings
@@ -35,7 +34,7 @@ from joblib import Parallel, delayed
 from spectral import envi
 from tqdm import tqdm
 
-from .ImageProcessor import ImageProcessor, CONDITIONS, check_model_kwargs, resolve_bands
+from .ImageProcessor import ImageProcessor, CONDITIONS, _check_model_kwargs, _resolve_bands
 from .MiniWASI import MiniWasi
 
 SUMMARY_COLUMNS = ["image", "valid_pixels", "failed", "not_converged", "inversion_s", "total_s",
@@ -43,27 +42,27 @@ SUMMARY_COLUMNS = ["image", "valid_pixels", "failed", "not_converged", "inversio
 
 
 ENVI_EXTENSIONS = (".bsq", ".bil", ".bip")      # input images; output is always .bsq
-# batch_summary.csv, column input_notes: bands / angles not from the header, or header differing from
-# the given values (angles set to the default are in the column default_angles)
+# batch_summary.csv, column input_notes: bands / angles not taken from the header (given, or for the FWHMs
+# from the band spacing; "argument_header_differs": given and different from the header). Angles set to
+# the default are in the column default_angles.
 INPUT_NOTES = {"default": None, "argument": "argument", "band spacing": "band_spacing",
-               "header (given values differ)": "header_differs_from_given",
                "argument (header differs)": "argument_header_differs"}
 T_DEFAULT = inspect.signature(MiniWasi.__init__).parameters["T"].default
 
 
-class BatchImageProcessor():
+class BatchImageProcessor:
     """
     Invert all ENVI images of a folder (or a given list of images) with ImageProcessor.
 
     in_dir:           folder with the input ENVI images (.bsq, .bil or .bip, each with a .hdr)
     out_dir:          output folder (created if needed)
-    wavelengths, FWHMs: band centres / widths [nm] for images whose header has no "wavelength" /
-                      "fwhm" (as in ImageProcessor; the header always wins). Bands and angles that do
-                      not come from the header, or headers that differ from the given values, are
-                      noted in the column input_notes of batch_summary.csv.
+    wavelengths, FWHMs: band centres / widths [nm] for all images; as in ImageProcessor, given values
+                      win over the headers, without them each image uses its header. Bands and
+                      angles that do not come from the header are noted in the column input_notes of
+                      batch_summary.csv (argument_header_differs: given and different from the header).
 
     Inversion and output, as in ImageProcessor:
-    weights, vary, init, bounds, max_iter, tol, block_size (default 10 000: lake images in one block),
+    weights, vary, init, bounds, max_iter, tol, block_size (default 10 000),
     output_wcs, output_iops, output_stderr. Each image is inverted on one core (no n_jobs / progress).
 
     Batch:
@@ -87,7 +86,7 @@ class BatchImageProcessor():
     def __init__(self, in_dir, out_dir, *, wavelengths=None, FWHMs=None, weights=None, vary=None, init=None, bounds=None,
                  max_iter=200, tol=1e-12, block_size=10_000, output_wcs=None, output_iops=None, output_stderr=None,
                  images=None, skip_existing=True, n_workers=8, chunk=25, **model_kwargs):
-        check_model_kwargs(model_kwargs, "BatchImageProcessor")
+        _check_model_kwargs(model_kwargs, "BatchImageProcessor")
         self.in_dir = in_dir
         self.out_dir = out_dir
         self.processor_kwargs = dict(wavelengths=wavelengths, FWHMs=FWHMs, weights=weights, vary=vary, init=init, bounds=bounds,
@@ -126,16 +125,15 @@ class BatchImageProcessor():
             t0 = time.perf_counter()
             try:
                 hdr = envi.read_envi_header(os.path.splitext(img)[0] + ".hdr")
-                wl, fwhm, _ = resolve_bands(hdr, self.processor_kwargs["wavelengths"],
+                wl, fwhm, _ = _resolve_bands(hdr, self.processor_kwargs["wavelengths"],
                                             self.processor_kwargs["FWHMs"], img)
                 setup = (tuple(wl), tuple(fwhm))
                 if setup not in models:
                     models[setup] = MiniWasi(wavelengths=wl, FWHMs=fwhm, **self.model_kwargs)
                 model = models[setup]
-                p = ImageProcessor(img, out, n_jobs=1, progress=False, model=model,
+                p = ImageProcessor(img, out, n_jobs=1, progress=False, verbose=False, model=model,
                                    **conditions, **self.processor_kwargs)
-                with contextlib.redirect_stdout(io.StringIO()):     # keep the console readable
-                    p.run()
+                p.run()
                 row.update(sza=p.angles["sza"], vza=p.angles["vza"], default_angles=" ".join(p.defaulted),
                            input_notes=" ".join(f"{k}={INPUT_NOTES[v]}"
                                                 for k, v in {**p.band_source, **p.angle_source}.items()
@@ -231,8 +229,8 @@ class BatchImageProcessor():
             warnings.warn(f"{stats['default_geometry']} images had no sza and/or vza in the header and none was given: "
                           f"default sza = 30 deg / vza = 0 deg used; see the 'default_angles' column in {summary_path}.")
         if stats["input_notes"]:
-            warnings.warn(f"{stats['input_notes']} images had bands or angles that are not (all) in the header, or a "
-                          f"header that differs from the given values; see the 'input_notes' "
+            warnings.warn(f"{stats['input_notes']} images had bands or angles that were given or not (all) in the "
+                          f"header; see the 'input_notes' "
                           f"column in {summary_path}.")
         if stats["errors"]:
             warnings.warn(f"{stats['errors']} images could not be processed; see the 'error' column in {summary_path}.")

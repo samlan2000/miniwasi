@@ -3,20 +3,20 @@ import os
 import time
 import warnings
 from datetime import datetime, timezone
-from importlib.metadata import version, PackageNotFoundError
 
 import numpy as np
 from spectral import envi
 from spectral.algorithms.resampling import build_fwhm
 
-from .MiniWASI import MiniWasi
+from . import __version__
+from .MiniWASI import MiniWasi, PARAMS, PHYTO
 
 IOP_NAMES = ("a", "a_cdom", "a_nap", "a_phy", "bb", "bb_nap", "bb_phy")
 # quantities with a standard error (output_stderr): the 10 parameters and the sums
 # C_phy = C_0 + ... + C_6 and C_nap = C_x + C_mie
-STDERR_NAMES = ("C_x", "C_mie", "C_y", "C_0", "C_1", "C_2", "C_3", "C_4", "C_5", "C_6", "C_phy", "C_nap")
-UNITS = {**{f"C_{i}": "µg/L" for i in range(7)}, "C_phy": "µg/L", "C_x": "mg/L", "C_mie": "mg/L",
-         "C_y": "1/m"}
+STDERR_NAMES = (*PARAMS, "C_phy", "C_nap")
+UNITS = {**{c: "µg/L" for c in PHYTO}, "C_phy": "µg/L", "C_x": "mg/L", "C_mie": "mg/L", "C_y": "1/m"}
+ANGLE_DEFAULTS = {"sza": 30.0, "vza": 0.0}      # [deg], used (with a warning) if neither given nor in the header
 
 
 # ---------------------------------------------------------------------------
@@ -29,7 +29,7 @@ MODEL_ARGS = set(inspect.signature(MiniWasi.__init__).parameters) - {"self", "wa
 CONDITIONS = ("T", "sza", "vza")
 
 
-def check_model_kwargs(model_kwargs, caller, model=None):
+def _check_model_kwargs(model_kwargs, caller, model=None):
     """Raise a clear error for arguments that are not MiniWasi arguments (e.g. typos)."""
     unknown = set(model_kwargs) - MODEL_ARGS
     if unknown:
@@ -40,34 +40,32 @@ def check_model_kwargs(model_kwargs, caller, model=None):
                          f"{sorted(set(model_kwargs) - set(CONDITIONS))} when creating the model.")
 
 
-def resolve_bands(header, wavelengths=None, FWHMs=None, source=""):
+def _resolve_bands(header, wavelengths=None, FWHMs=None, source=""):
     """
-    Band centres and widths [nm] of an image: from the header ("wavelength", "fwhm"), else the
-    given values, else (FWHMs only) half the distance to the neighbouring bands, as
-    MiniWasi(FWHMs=None) would use. Given values never override the header (a warning is
-    issued if they differ from it).
+    Band centres and widths [nm] of an image, in this order: the given values, the header
+    ("wavelength", "fwhm"), and (FWHMs only) half the distance to the neighbouring bands, as
+    MiniWasi(FWHMs=None) would use (with a warning). FWHMs may be one number for all bands.
     Returns wavelengths, FWHMs (arrays, one value per band) and {"wavelength": src, "fwhm": src}
-    with src "header", "header (given values differ)", "argument" or "band spacing".
+    with src "argument", "argument (header differs)", "header" or "band spacing".
     """
     n = int(header["bands"])
     values, sources = {}, {}
     for key, given in (("wavelength", wavelengths), ("fwhm", FWHMs)):
+        in_header = None
         if key in header:
-            value = np.array([float(w) for w in header[key]])
-            if value.size != n:
-                raise ValueError(f"{source}: header has {value.size} {key} values for {n} bands.")
-            sources[key] = "header"
-            if given is not None:
-                g = np.asarray(given, dtype=float)
-                if g.shape not in ((), (n,)) or not np.allclose(g, value):
-                    sources[key] = "header (given values differ)"
-                    warnings.warn(f"{source}: the given {key} values differ from the header; the header is used.")
-        elif given is not None:
+            in_header = np.array([float(w) for w in header[key]])
+            if in_header.size != n:
+                raise ValueError(f"{source}: header has {in_header.size} {key} values for {n} bands.")
+        if given is not None:
             g = np.asarray(given, dtype=float)
             if g.shape != (n,) and not (key == "fwhm" and g.ndim == 0):
                 raise ValueError(f"{source}: {g.size} {key} values given for {n} bands.")
             value = np.broadcast_to(g, (n,)).copy()
-            sources[key] = "argument"
+            sources[key] = ("argument (header differs)" if in_header is not None and not np.allclose(in_header, value)
+                            else "argument")
+        elif in_header is not None:
+            value = in_header
+            sources[key] = "header"
         elif key == "wavelength":
             raise ValueError(f"{source}: no 'wavelength' in the header and no wavelengths given.")
         else:
@@ -79,25 +77,55 @@ def resolve_bands(header, wavelengths=None, FWHMs=None, source=""):
     return values["wavelength"], values["fwhm"], sources
 
 
-class ImageProcessor():
+def _resolve_angles(header, sza=None, vza=None, source=""):
+    """
+    Sun zenith and viewing angle [deg] of an image, in this order: the given value, the header
+    ("sza = 31" or "sza = {31}"), and the default (ANGLE_DEFAULTS, with a warning).
+    Returns {"sza": .., "vza": ..}, {"sza": src, "vza": src} with src "argument",
+    "argument (header differs)", "header" or "default", and the list of defaulted angles.
+    """
+    angles, sources, defaulted = {}, {}, []
+    for key, given in (("sza", sza), ("vza", vza)):
+        in_header = None
+        if key in header:
+            value = header[key][0] if isinstance(header[key], list) else header[key]
+            in_header = float(value.strip("{} "))
+        if given is not None:
+            angles[key] = float(given)
+            sources[key] = ("argument (header differs)" if in_header is not None and not np.isclose(in_header, angles[key])
+                            else "argument")
+        elif in_header is not None:
+            angles[key] = in_header
+            sources[key] = "header"
+        else:
+            angles[key] = ANGLE_DEFAULTS[key]
+            sources[key] = "default"
+            defaulted.append(key)
+            warnings.warn(f"{source}: '{key}' neither in the header nor given; using {angles[key]:g} deg.")
+    return angles, sources, defaulted
+
+
+class ImageProcessor:
     """
     Invert an ENVI image of R_rs [1/sr] pixel by pixel with MiniWasi and write the results as ENVI BSQ.
 
     img_path:     ENVI image (.bsq, .bil or .bip; the interleave is read from the header), with
-                  the header next to it (same name, .hdr). The header needs "wavelength" and "fwhm".
+                  the header next to it (same name, .hdr).
     out_path:     output image; always written as ENVI BSQ, so the extension is set to .bsq
-    wavelengths, FWHMs: band centres / widths [nm], only used if the header has no "wavelength" /
-                  "fwhm" (the header always wins; a warning is issued if they differ). FWHMs may be
-                  one number for all bands. Without fwhm in header and argument, half the distance
-                  to the neighbouring bands is used (with a warning).
+    wavelengths, FWHMs: band centres / widths [nm]. Given values win over the header ("wavelength",
+                  "fwhm"); without them the header is used. FWHMs may be one number for all bands.
+                  Without fwhm in argument and header, half the distance to the neighbouring bands is
+                  used (with a warning). The source of each is written to the output header.
 
     Inversion (as in MiniWasi.invert):
-    weights, vary, init, bounds, max_iter, tol
+    weights, vary, init, bounds, max_iter, tol (defaults: vary C_0, C_x, C_y from init C_0 = 3, C_x = 1,
+                  C_y = 0.1; bounds as MiniWasi)
     block_size, n_jobs: pixels are fitted in blocks of block_size, on n_jobs cores (default 1; -1 = all)
     progress:     tqdm progress bar over the blocks
+    verbose:      print a line at the start and end of run() (default True)
 
     Output:
-    output_wcs:   fitted concentrations written as bands (C_phy, the sum of all phytoplankton
+    output_wcs:   concentrations written as bands, in the given order (C_phy, the sum of all phytoplankton
                   classes, the fit residual and the relative residual are always written; relative
                   residual = residual / mean R_rs over the fitted bands, e.g. keep pixels <= 0.2)
     output_iops:  IOP spectra written as bands ("a", "a_cdom", "a_nap", "a_phy", "bb", "bb_nap", "bb_phy")
@@ -107,29 +135,29 @@ class ImageProcessor():
 
     Model:
     **model_kwargs: any MiniWasi argument (e.g. T, resampling, bb_phy_spec, s_cdom, sza, vza);
-                  the bands are given by the header (or wavelengths / FWHMs above).
-                  sza, vza [deg]: the given values are used if given (they win over the header, e.g.
-                  sza = vza = 0 for reflectances normalised to zenith sun and nadir view, as POLYMER's);
-                  otherwise read from the header ("sza", "vza"). Neither: 30 and 0 deg with a warning.
+                  the bands are set by wavelengths / FWHMs above.
+                  sza, vza [deg]: as the bands, given values win over the header ("sza", "vza"), e.g.
+                  sza = vza = 0 for reflectances normalised to zenith sun and nadir view (as POLYMER's).
+                  Neither given nor in the header: 30 and 0 deg with a warning.
     model:        optional MiniWasi object to use instead of creating one (skips resampling the
                   SIOPs, e.g. for many images with the same bands). Its wavelengths must match the
                   image; only T, sza and vza may then be given, and are set on the model.
     """
 
     def __init__(self, img_path, out_path, *, wavelengths=None, FWHMs=None, weights=None, vary=None, init=None, bounds=None,
-                 max_iter=200, tol=1e-12, block_size=2000, n_jobs=1, progress=True,
+                 max_iter=200, tol=1e-12, block_size=2000, n_jobs=1, progress=True, verbose=True,
                  output_wcs=None, output_iops=None, output_stderr=None, model=None, **model_kwargs):
-        check_model_kwargs(model_kwargs, "ImageProcessor", model)
+        _check_model_kwargs(model_kwargs, "ImageProcessor", model)
         self.img_path = img_path
         self.wavelengths_in, self.FWHMs_in = wavelengths, FWHMs
         self.out_path = os.path.splitext(out_path)[0] + ".bsq"     # output is always BSQ
         self.weights = weights
         self.vary = dict(vary or {"C_0": True, "C_x": True, "C_y": True})
-        self.bounds = dict(bounds or {"C_y": (0, 10), "C_0": (0, 100), "C_x": (0, 50)})
+        self.bounds = dict(bounds or {})        # parameters not given: MiniWasi defaults
         self.init = dict(init or {"C_y": 0.1, "C_0": 3, "C_x": 1})
         self.max_iter, self.tol = max_iter, tol
-        # C_phy is always written (after the concentrations), so it is not listed here
-        self.output_wcs = sorted(set(output_wcs or ["C_0", "C_x", "C_y"]) - {"C_phy"})
+        # given order, no repeats; C_phy is always written (after the concentrations), so it is not listed here
+        self.output_wcs = [c for c in dict.fromkeys(output_wcs or ["C_0", "C_x", "C_y"]) if c != "C_phy"]
         self.output_iops = sorted(output_iops if output_iops is not None else [])
         unknown = set(self.output_iops) - set(IOP_NAMES)
         if unknown:
@@ -146,6 +174,7 @@ class ImageProcessor():
         self.block_size = block_size
         self.n_jobs = n_jobs
         self.progress = progress
+        self.verbose = verbose
         self.results = None
 
     def run(self):
@@ -160,32 +189,12 @@ class ImageProcessor():
         # Read ENVI header (metadata + georeference) and cube
         # -------------------------------------------------
         header = envi.read_envi_header(hdr_path)
-        wavelengths, FWHMs, self.band_source = resolve_bands(header, self.wavelengths_in, self.FWHMs_in,
-                                                             self.img_path)
-        # geometry [deg]: given value, else ENVI header ("sza = 31" or "sza = {31}"), else default.
-        # Given values win, e.g. sza = vza = 0 for reflectances normalised to zenith sun and nadir view.
-        self.defaulted = []                 # angles for which the default was used
-        self.angles = angles = {}
-        self.angle_source = {}
-        for key, given, default in (("sza", self.sza, 30.0), ("vza", self.vza, 0.0)):
-            in_header = None
-            if key in header:
-                value = header[key][0] if isinstance(header[key], list) else header[key]
-                in_header = float(value.strip("{} "))
-            if given is not None:
-                angles[key] = float(given)
-                self.angle_source[key] = ("argument (header differs)"
-                                          if in_header is not None and not np.isclose(in_header, angles[key])
-                                          else "argument")
-            elif in_header is not None:
-                angles[key] = in_header
-                self.angle_source[key] = "header"
-            else:
-                angles[key] = default
-                self.angle_source[key] = "default"
-                self.defaulted.append(key)
-                warnings.warn(f"{self.img_path}: '{key}' neither in the header nor given; using {default:g} deg.")
-        sza, vza = angles["sza"], angles["vza"]
+        wavelengths, FWHMs, self.band_source = _resolve_bands(header, self.wavelengths_in, self.FWHMs_in,
+                                                              self.img_path)
+        # geometry [deg]: given values win over the header, e.g. sza = vza = 0 for reflectances
+        # normalised to zenith sun and nadir view; self.defaulted: angles set to the default
+        self.angles, self.angle_source, self.defaulted = _resolve_angles(header, self.sza, self.vza, self.img_path)
+        sza, vza = self.angles["sza"], self.angles["vza"]
 
         with warnings.catch_warnings():     # NaN outside the lake is expected
             warnings.filterwarnings("ignore", "Image data contains NaN values.")
@@ -218,7 +227,8 @@ class ImageProcessor():
         pixels = cube.reshape(-1, bands)
         valid = np.all(np.isfinite(pixels), axis=1) & ~np.all(pixels == 0, axis=1) & ~np.any(pixels == -9999, axis=1)
         self.valid = valid.reshape(lines, samples)
-        print(f"Starting batched inversion of {valid.sum()} valid pixels...")
+        if self.verbose:
+            print(f"Starting batched inversion of {valid.sum()} valid pixels...")
 
         flat = np.full((lines * samples, self.n_bands_out), np.nan, dtype=np.float32)
         self.fit = None
@@ -244,7 +254,7 @@ class ImageProcessor():
             for k, name in enumerate(self.output_wcs):
                 out_valid[:, k] = self.fit["params"][name]
             # total phytoplankton: sum of all classes (fixed ones at their init value)
-            out_valid[:, n_wcs] = sum(self.fit["params"][f"C_{i}"] for i in range(7))
+            out_valid[:, n_wcs] = sum(self.fit["params"][c] for c in PHYTO)
             # standard errors (NaN: not fitted, on a bound, or no degrees of freedom left)
             for k, name in enumerate(self.output_stderr):
                 out_valid[:, n_wcs + 1 + k] = self.fit["stderr"].get(name, np.nan)
@@ -276,10 +286,6 @@ class ImageProcessor():
         out_hdr.pop("fwhm", None)
 
         # processing information (wall-clock times; "total" excludes writing the file itself)
-        try:
-            pkg_version = version("miniwasi")
-        except PackageNotFoundError:
-            pkg_version = "unknown"
         n_valid = int(valid.sum())
         t_total = time.perf_counter() - t_start
         self.timing = {
@@ -289,7 +295,7 @@ class ImageProcessor():
             "ms_per_pixel": 1e3 * t_inv / n_valid if n_valid else 0.0,
         }
         out_hdr["processing date"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        out_hdr["miniwasi version"] = pkg_version
+        out_hdr["miniwasi version"] = __version__
         out_hdr["siop resampling"] = self.model.resampling
         out_hdr["processing time total (s)"] = round(t_total, 3)
         out_hdr["processing time inversion (s)"] = round(t_inv, 3)
@@ -317,12 +323,18 @@ class ImageProcessor():
             metadata=out_hdr,
             force=True,
         )
-        print(f"Saved ENVI BSQ: {self.out_path}  "
-              f"(total {t_total:.1f} s, inversion {t_inv:.1f} s, {n_valid} valid pixels)")
+        if self.verbose:
+            print(f"Saved ENVI BSQ: {self.out_path}  "
+                  f"(total {t_total:.1f} s, inversion {t_inv:.1f} s, {n_valid} valid pixels)")
 
         return self.results
 
-    def plot_results(self, out_path=None):
+    def plot_results(self, out_path=None, show=True):
+        """
+        Map of each concentration in output_wcs (colour scale: 2nd to 98th percentile).
+        out_path: save the figure there (PNG, 300 dpi); show: plt.show() (False: e.g. in scripts
+        that only save the figure). Returns the figure. Needs matplotlib (pip install miniwasi[plot]).
+        """
         import matplotlib.pyplot as plt     # only needed here: processing does not load matplotlib
 
         def pclip(a, low=2, high=98):
@@ -343,5 +355,8 @@ class ImageProcessor():
         plt.tight_layout()
         if out_path:
             plt.savefig(out_path, dpi=300)
-            print(f".png of inversion results saved at: {out_path}")
-        plt.show()
+            if self.verbose:
+                print(f".png of inversion results saved at: {out_path}")
+        if show:
+            plt.show()
+        return fig

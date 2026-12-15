@@ -1,30 +1,81 @@
 import copy
-import numpy as np
-from . import resampling as _siop      # module; 'resampling' is also an argument of MiniWasi
 import warnings
-from tqdm import tqdm
+
+import numpy as np
 from joblib import Parallel, delayed
+from tqdm import tqdm
+
+from . import resampling as _siop      # module; 'resampling' is also an argument of MiniWasi
+
+# Parameters of the model: NAP (Type I and II), CDOM and the 7 phytoplankton classes
+PHYTO = [f"C_{i}" for i in range(7)]
+PARAMS = ["C_x", "C_mie", "C_y", *PHYTO]
+DEFAULT_BOUNDS = {"C_x": (0, 100), "C_mie": (0, 100), "C_y": (0, 10), **{c: (0, 50) for c in PHYTO}}
+
+# Subsurface remote sensing reflectance r_rs = f_rs * wb (Albert and Mobley 2003, as in WASI):
+#   f_rs = F_GEO_0 (1 + F_GEO_SUN / cos(sza_w)) (1 + F_GEO_VIEW / cos(vza_w)) * (1 + F_POLY_1 wb - F_POLY_2 wb^2 + F_POLY_3 wb^3)
+F_GEO_0, F_GEO_SUN, F_GEO_VIEW = 0.0512, 0.1098, 0.4021
+F_POLY_1, F_POLY_2, F_POLY_3 = 4.6659, 7.8387, 5.4571
+T_REF = 20                      # reference temperature [deg C] of the water absorption spectrum
+VZA_MIN = 0.0001                # [deg]; vza = 0 is replaced by this (Fresnel reflectance 0/0 at nadir)
+
+# Intermediate results of forward() kept on the model (dropped before copying it to worker processes)
+_FORWARD_ATTRS = ("a_cdom", "a_phy", "a_nap", "a_wc", "a", "bb_phy", "bb_nap", "bb_wc", "bb", "wb",
+                  "f_rs_geometry", "f_rs_poly", "r_rs_below", "xi", "R_rs", "Kd")
 
 
-class MiniWasi():
+class MiniWasi:
     """
-    Vectorised WASI-type bio-optical model for deep water.
+    Vectorised WASI-type bio-optical model for optically deep water (WASI: Gege 2004, 2014), with a
+    batched, bounded Levenberg-Marquardt inversion (invert) and analytic derivatives.
+
+    Concentrations (arguments of forward and invert): C_0 ... C_6 phytoplankton classes [mg m-3]
+    (C_0 mean phytoplankton of Lake Constance, C_1 cryptophyta, C_2 cyanobacteria (PE), C_3 diatoms,
+    C_4 dinoflagellates, C_5 green algae, C_6 cyanobacteria (PC); files in resampling.py), C_x NAP Type I [g m-3],
+    C_mie NAP Type II [g m-3], C_y CDOM absorption at 440 nm [m-1].
+
+    Bands:
+    wavelengths:      band centres [nm]; default 400, 401, ..., 900 nm
+    FWHMs:            band widths [nm], one number or one per band; None: from the band spacing
+    resampling:       "bandresampler" (default, as earlier miniwasi versions) or "wasi" (as WASI 7),
+                      see resampling.py
+
+    Conditions (scalars, or one value per spectrum; can be changed with set_conditions):
+    T:                water temperature [deg C] (WASI T_W); default 20
+    sza, vza:         sun zenith and viewing angle [deg]; defaults 30 and 0
+
+    Model constants (WASI names in brackets):
+    bb_phy_spec:      specific backscattering of phytoplankton at 526 nm [m2 mg-1] (bb*_ph); 0.001
+    bb_nap_spec:      specific backscattering of NAP Type I [m2 g-1] (bb*_X); 0.0086
+    bb_mie_spec:      specific backscattering of NAP Type II at 500 nm [m2 g-1] (bb*_Mie); 0.0042
+    n:                exponent of the NAP Type II backscattering, (lambda/500)^n; -1
+    a_nap_spec_440nm: specific absorption of NAP at 440 nm [m2 g-1] (a*_NAP(440)); 0.041
+    s_cdom, s_nap:    spectral slopes of CDOM and NAP absorption [nm-1] (S, S_NAP); 0.014, 0.011
+    a_cdom_norm_from_file: normalised CDOM absorption from the file Y_Gauss.aN instead of exp(-s_cdom (lambda - 440))
+    b:                backscattering coefficient of pure water at 500 nm [m-1] (b_1 / 2 for fresh water); 0.00111
+    sigma:            reflection factor of downwelling irradiance (sigma_Ed); 0.03
+    sigma_Lu:         reflection factor of upwelling radiance (sigma_L^-): a number (0.02, as WASI), or
+                      "fresnel" (Fresnel reflectance at the viewing angle, Eq. 2.24 of the WASI 7 manual)
+    nw:               refractive index of water; 1.33
+    Q:                ratio of upwelling irradiance to radiance [sr]; 5
+    rho_u:            reflection factor for upwelling irradiance (rho_u); 0.54
+
+    Above-water R_rs = xi * r_rs / (1 - rho_u * Q * r_rs) with xi = (1 - sigma)(1 - sigma_Lu) / nw^2 (as in WASI).
     """
 
-    def __init__(self, wavelengths = np.arange(400,901), FWHMs = 1,
-                 T=20, vza=0.0001, sza=30,
-                 bb_nap_spec=0.0086, bb_mie_spec=0.0042, a_spec_nap_440nm=0.041, bb_phy_spec=0.001, 
-                 s_cdom=0.014, s_nap=0.011, n=-1, b=0.00111, sigma_Lu = 0.02, sigma=0.03, nw=1.33, Q=5,
-                 a_norm_y_from_file = False, resampling = "bandresampler"
-                 ):
+    def __init__(self, wavelengths=None, FWHMs=1,
+                 T=20, vza=0, sza=30,
+                 bb_nap_spec=0.0086, bb_mie_spec=0.0042, a_nap_spec_440nm=0.041, bb_phy_spec=0.001,
+                 s_cdom=0.014, s_nap=0.011, n=-1, b=0.00111, sigma_Lu=0.02, sigma=0.03, nw=1.33, Q=5,
+                 rho_u=0.54, a_cdom_norm_from_file=False, resampling="bandresampler"):
 
-        self.wavelengths = np.asarray(wavelengths, dtype=float)
+        self.wavelengths = np.asarray(np.arange(400, 901) if wavelengths is None else wavelengths, dtype=float)
         self.resampling = resampling
 
         self.bb_nap_spec = bb_nap_spec      # specific backscattering of NAP Type I, C_x (WASI bb_X)
         self.bb_mie_spec = bb_mie_spec      # specific backscattering of NAP Type II, C_mie, at 500 nm (WASI bb_Mie)
-        self.a_spec_nap_440nm = a_spec_nap_440nm
-        self.bb_phy_spec=bb_phy_spec
+        self.a_nap_spec_440nm = a_nap_spec_440nm
+        self.bb_phy_spec = bb_phy_spec
         self.s_cdom = s_cdom
         self.s_nap = s_nap
         self.n = n
@@ -32,6 +83,7 @@ class MiniWasi():
         self.sigma = sigma
         self.nw = nw
         self.Q = Q
+        self.rho_u = rho_u
         # Reflection factor for upwelling radiance at the water surface (WASI: sigma_Lu, sigma_L^-),
         # used in R_rs = (1 - sigma_Ed)(1 - sigma_Lu)/n_W^2 * ...:
         #   a number (scalar or one value per observation; WASI default: constant 0.02), or
@@ -47,37 +99,37 @@ class MiniWasi():
         # miniwasi versions) or "wasi" (Gaussian band response as in WASI)
         # Normalized CDOM absorption (1 at 440 nm): file (Gaussian model) or exponential
         method = self.resampling
-        self.a_norm_y = (_siop.resample(_siop.CDOM_NORM, self.wavelengths, FWHMs, method=method)
-                         if a_norm_y_from_file
+        self.a_cdom_norm = (_siop.resample(_siop.CDOM_NORM, self.wavelengths, FWHMs, method=method)
+                         if a_cdom_norm_from_file
                          else np.exp(-self.s_cdom*(self.wavelengths-440)))
 
         # Normalized NAP absorption (1 at 440 nm)
-        self.a_norm_nap = np.exp(-self.s_nap*(self.wavelengths-440))
+        self.a_nap_norm = np.exp(-self.s_nap*(self.wavelengths-440))
 
         # Absorption of pure water at 20 degC
         self.a_w_res = _siop.resample(_siop.WATER, self.wavelengths, FWHMs, method=method)
         # Specific absorption of the 7 phytoplankton classes C_0 ... C_6 (resampling.py, PHYTO):
         # 6 WASI7 classes + CYANO_PC; shape (L, 7)
-        self.a_i_spec_res = _siop.resample_phyto(self.wavelengths, FWHMs, method=method)
+        self.a_phy_spec_res = _siop.resample_phyto(self.wavelengths, FWHMs, method=method)
         # Normalized backscattering of phytoplankton
         self.bb_phy_norm_res = _siop.resample(_siop.BB_PHY_NORM, self.wavelengths, FWHMs, method=method)
         # Temperature gradient of pure water absorption
-        self.da_W_div_dT_res = _siop.resample(_siop.DAW_DT, self.wavelengths, FWHMs, method=method)
+        self.da_w_dT_res = _siop.resample(_siop.DAW_DT, self.wavelengths, FWHMs, method=method)
 
         # Backscattering of water: b is salinity-dependent
         self.bb_w = self.b * (self.wavelengths/500)**(-4.32)
 
         # Derivatives of a and bb with respect to each concentration.
         # The model is linear in all C_* at the IOP level, so these are constant spectra.
-        a_nap_unit = self.a_spec_nap_440nm * self.a_norm_nap
+        a_nap_unit = self.a_nap_spec_440nm * self.a_nap_norm
         bb_phy_unit = self.bb_phy_spec * self.bb_phy_norm_res
-        self.da_dC = {'C_x': a_nap_unit, 'C_mie': a_nap_unit, 'C_y': self.a_norm_y}
+        self.da_dC = {'C_x': a_nap_unit, 'C_mie': a_nap_unit, 'C_y': self.a_cdom_norm}
         self.dbb_dC = {'C_x': self.bb_nap_spec * np.ones(self.wavelengths.shape),
                        'C_mie': self.bb_mie_spec * (self.wavelengths / 500)**self.n,
                        'C_y': np.zeros(self.wavelengths.shape)}
-        for i in range(7):
-            self.da_dC[f'C_{i}'] = self.a_i_spec_res[:, i]
-            self.dbb_dC[f'C_{i}'] = bb_phy_unit
+        for i, name in enumerate(PHYTO):
+            self.da_dC[name] = self.a_phy_spec_res[:, i]
+            self.dbb_dC[name] = bb_phy_unit
 
         # Geometry- and temperature-dependent constants
         self.set_conditions(T=T, vza=vza, sza=sza)
@@ -93,14 +145,13 @@ class MiniWasi():
             self.T = np.asarray(T, dtype=float)
         if vza is not None:
             vza = np.asarray(vza, dtype=float)
-            self.vza = np.radians(np.where(vza != 0, vza, 0.0001))  # avoid division by zero
+            self.vza = np.radians(np.where(vza != 0, vza, VZA_MIN))  # avoid 0/0 in the Fresnel reflectance
         if sza is not None:
             self.sza = np.radians(np.asarray(sza, dtype=float))
 
-        # Viewing angle in water
-        self.inwater_vza = np.arcsin(np.sin(self.vza)/1.33)
-        # Sun zenith angle in water
-        self.inwater_sza = np.arcsin(np.sin(self.sza)/1.33)
+        # Viewing and sun zenith angle in water
+        self.inwater_vza = np.arcsin(np.sin(self.vza)/self.nw)
+        self.inwater_sza = np.arcsin(np.sin(self.sza)/self.nw)
         # Reflection factor for upwelling radiance at the air–water interface
         if isinstance(self._sigma_Lu_setting, str):     # "fresnel": Fresnel reflectance at the viewing angle
             num_sin = np.sin(self.vza - self.inwater_vza) ** 2
@@ -119,8 +170,8 @@ class MiniWasi():
 
     def defined_bands(self):
         """Boolean mask (L,) of the bands where all resampled SIOPs/water data are finite."""
-        spectra = (self.a_w_res, self.a_i_spec_res, self.bb_phy_norm_res, self.da_W_div_dT_res,
-                   self.a_norm_y, self.a_norm_nap, self.bb_w)
+        spectra = (self.a_w_res, self.a_phy_spec_res, self.bb_phy_norm_res, self.da_w_dT_res,
+                   self.a_cdom_norm, self.a_nap_norm, self.bb_w)
         L = len(self.wavelengths)
         return np.all([np.all(np.isfinite(np.reshape(x, (L, -1))), axis=1) for x in spectra], axis=0)
 
@@ -131,8 +182,8 @@ class MiniWasi():
         resampling the SIOPs again. invert() uses it to fit only the bands with weight > 0.
         """
         sub = copy.copy(self)
-        for name in ('wavelengths', 'a_norm_y', 'a_norm_nap', 'a_w_res', 'a_i_spec_res',
-                     'bb_phy_norm_res', 'da_W_div_dT_res', 'bb_w'):
+        for name in ('wavelengths', 'a_cdom_norm', 'a_nap_norm', 'a_w_res', 'a_phy_spec_res',
+                     'bb_phy_norm_res', 'da_w_dT_res', 'bb_w'):
             setattr(sub, name, getattr(self, name)[bands])
         sub.da_dC = {k: v[bands] for k, v in self.da_dC.items()}
         sub.dbb_dC = {k: v[bands] for k, v in self.dbb_dC.items()}
@@ -148,13 +199,15 @@ class MiniWasi():
         return x[:, None]
 
 
-    def forward(self, C_x = 0, C_mie = 0, C_y = 0, C_0 = 0, C_1 = 0, C_2 = 0, C_3 = 0, C_4 = 0, C_5 = 0,
-                C_6 = 0, obs=None):
+    def forward(self, C_x=0, C_mie=0, C_y=0, C_0=0, C_1=0, C_2=0, C_3=0, C_4=0, C_5=0, C_6=0, obs=None):
         """
+        Above-water remote sensing reflectance R_rs [sr-1] for the given concentrations.
         Every C_* may be a scalar or an array of shape (N,). With scalars all outputs have
         shape (L,), otherwise (N, L), i.e. (number of spectra, number of bands).
         obs: only needed with per-observation conditions; indices of the observations
              (entries of T/vza/sza) that the N spectra belong to. Default: all of them.
+        The IOPs (a, a_cdom, a_nap, a_phy, bb, bb_nap, bb_phy, ...) and intermediate results of the
+        call are kept as attributes; _jacobian() uses them.
         """
 
         # Concentrations as columns so that they broadcast against wavelengths
@@ -175,22 +228,21 @@ class MiniWasi():
 
         # CDOM component
         # C_y = a_cdom_440nm
-        self.a_cdom = C_y * self.a_norm_y
+        self.a_cdom = C_y * self.a_cdom_norm
 
         # Phytoplankton component
-        self.a_phy = C_0*self.a_i_spec_res[:,0] + C_1*self.a_i_spec_res[:,1] + C_2*self.a_i_spec_res[:,2] + C_3*self.a_i_spec_res[:,3] + C_4*self.a_i_spec_res[:,4] + C_5*self.a_i_spec_res[:,5] + C_6*self.a_i_spec_res[:,6]
+        self.a_phy = C_0*self.a_phy_spec_res[:,0] + C_1*self.a_phy_spec_res[:,1] + C_2*self.a_phy_spec_res[:,2] + C_3*self.a_phy_spec_res[:,3] + C_4*self.a_phy_spec_res[:,4] + C_5*self.a_phy_spec_res[:,5] + C_6*self.a_phy_spec_res[:,6]
         C_phy = C_0 + C_1 + C_2 + C_3 + C_4 + C_5 + C_6
 
         # NAP component
         # Normalized nap absorption coefficient
         C_nap = C_x + C_mie
-        # WASI a_spec_nap_440nm: 0.055, manual: 0.041
-        self.a_nap = C_nap * self.a_spec_nap_440nm * self.a_norm_nap
+        # WASI a_nap_spec_440nm: 0.055, manual: 0.041
+        self.a_nap = C_nap * self.a_nap_spec_440nm * self.a_nap_norm
 
         # Bulk absorption
-        T0 = 20
         self.a_wc = self.a_cdom + self.a_nap + self.a_phy
-        self.a = self.a_w_res + (T - T0) * self.da_W_div_dT_res + self.a_wc
+        self.a = self.a_w_res + (T - T_REF) * self.da_w_dT_res + self.a_wc
 
         ## BACKSCATTERING
 
@@ -214,29 +266,29 @@ class MiniWasi():
         self.wb = (self.bb/(self.a+self.bb))
 
         # Account for anisotropy (polynomial in wb times a geometry factor)
-        self.f_rs_geometry = 0.0512 * (1 + 0.1098/np.cos(inwater_sza)) * (1 + 0.4021/np.cos(inwater_vza))
-        self.f_rs_poly = 1 + 4.6659 * self.wb - 7.8387 * self.wb**2 + 5.4571 * self.wb**3
+        self.f_rs_geometry = F_GEO_0 * (1 + F_GEO_SUN/np.cos(inwater_sza)) * (1 + F_GEO_VIEW/np.cos(inwater_vza))
+        self.f_rs_poly = 1 + F_POLY_1 * self.wb - F_POLY_2 * self.wb**2 + F_POLY_3 * self.wb**3
         f_rs = self.f_rs_geometry * self.f_rs_poly
 
         # below water
         self.r_rs_below = f_rs * self.wb
-        
-        
+
         # xi = (1 - sigma_Ed) * (1 - sigma_Lu) / nW**2 with sigma_Ed = 0.03, nW = 1.33 (WASI defaults);
         # 0.5374 for sigma_Lu = 0.02 (the constant used in WASI6)
         self.xi = (1-self.sigma)*(1-sigma_Lu)/self.nw**2
 
-        self.R_rs = self.xi * (self.r_rs_below/(1-0.54*self.Q*self.r_rs_below))
+        self.R_rs = self.xi * (self.r_rs_below/(1-self.rho_u*self.Q*self.r_rs_below))
 
-        # Kd for jonas
-        self.Kd = 1.0546 * ((self.a + self.bb) / np.cos(inwater_sza))
+        # Diffuse attenuation coefficient of downwelling irradiance (not needed by the inversion; disabled)
+        # self.Kd = 1.0546 * ((self.a + self.bb) / np.cos(inwater_sza))
 
         return self.R_rs
 
 
-    def jacobian(self, names):
+    def _jacobian(self, names):
         """
-        Derivatives dR_rs/dC of the LAST forward() call for the parameters in `names`.
+        Derivatives dR_rs/dC of the LAST forward() call for the parameters in `names` (uses the
+        intermediate results that forward() keeps on the model, so call forward() first).
         Returns shape (L, p) for a single spectrum or (N, L, p).
 
         Chain rule through the model:
@@ -246,10 +298,10 @@ class MiniWasi():
         wb = self.wb
         r = self.r_rs_below
 
-        # R_rs = xi * r / (1 - 0.54 Q r)   (0.54 Q = 2.7 for the default Q = 5)
-        dRrs_dr = self.xi / (1 - 0.54*self.Q*r)**2
+        # R_rs = xi * r / (1 - rho_u Q r)
+        dRrs_dr = self.xi / (1 - self.rho_u*self.Q*r)**2
         # r = f_rs_geometry * f_rs_poly(wb) * wb
-        df_rs_poly_dwb = 4.6659 - 2*7.8387 * wb + 3*5.4571 * wb**2
+        df_rs_poly_dwb = F_POLY_1 - 2*F_POLY_2 * wb + 3*F_POLY_3 * wb**2
         dr_dwb = self.f_rs_geometry * (self.f_rs_poly + wb * df_rs_poly_dwb)
         # wb = bb / (a + bb)
         dwb_da = -self.bb / (self.a + self.bb)**2
@@ -299,35 +351,6 @@ class MiniWasi():
             result['n_iter']   number of iterations
         """
 
-        # defaults
-        param_names = ['C_x', 'C_mie', 'C_y', 'C_0', 'C_1', 'C_2', 'C_3', 'C_4', 'C_5', 'C_6']
-
-        default_init = {
-            'C_x': 0.0,
-            'C_mie': 0.0,
-            'C_y': 0.0,
-            'C_0': 0.0,
-            'C_1': 0.0,
-            'C_2': 0.0,
-            'C_3': 0.0,
-            'C_4': 0.0,
-            'C_5': 0.0,
-            'C_6': 0.0,
-        }
-
-        default_bounds = {
-            'C_x': (0, 100),
-            'C_mie': (0, 100),
-            'C_y': (0, 10),
-            'C_0': (0, 50),
-            'C_1': (0, 50),
-            'C_2': (0, 50),
-            'C_3': (0, 50),
-            'C_4': (0, 50),
-            'C_5': (0, 50),
-            'C_6': (0, 50),
-        }
-
         # spectra
         single = np.ndim(Rrs_measured) == 1
         Rrs_measured = np.atleast_2d(np.asarray(Rrs_measured, dtype=float))
@@ -356,13 +379,13 @@ class MiniWasi():
 
         # user overrides
         vary = vary or {}
-        init = {**default_init, **(init or {})}
-        bounds = {**default_bounds, **(bounds or {})}
+        init = {**{name: 0.0 for name in PARAMS}, **(init or {})}
+        bounds = {**DEFAULT_BOUNDS, **(bounds or {})}
 
-        free = [name for name in param_names if vary.get(name, False)]
+        free = [name for name in PARAMS if vary.get(name, False)]
         if not free:
             raise ValueError("No parameter is set to vary.")
-        fixed = {name: init[name] for name in param_names if name not in free}
+        fixed = {name: init[name] for name in PARAMS if name not in free}
         lower = np.array([bounds[name][0] for name in free], dtype=float)
         upper = np.array([bounds[name][1] for name in free], dtype=float)
         start = np.clip([init[name] for name in free], lower, upper)
@@ -383,8 +406,7 @@ class MiniWasi():
         else:
             # drop the (possibly large) outputs of earlier forward() calls before the model
             # is copied to the worker processes
-            for name in ('a_cdom', 'a_phy', 'a_nap', 'a_wc', 'a', 'bb_phy', 'bb_nap', 'bb_wc', 'bb', 'wb',
-                         'f_rs_geometry', 'f_rs_poly', 'r_rs_below', 'xi', 'R_rs', 'Kd'):
+            for name in _FORWARD_ATTRS:
                 fit_model.__dict__.pop(name, None)
             tasks = (delayed(fit_model._levenberg_marquardt)(Rrs_fit[s:s+block_size], obs[s:s+block_size], **settings)
                      for s in starts)
@@ -396,7 +418,7 @@ class MiniWasi():
         # results
         params = {name: np.full(N, value, dtype=float) for name, value in fixed.items()}
         params.update({name: theta[:, k] for k, name in enumerate(free)})
-        params = {name: params[name] for name in param_names}
+        params = {name: params[name] for name in PARAMS}
         result = {
             'params': params,
             'stderr': {**{name: stderr[:, k] for k, name in enumerate(free)},
@@ -430,14 +452,14 @@ class MiniWasi():
             """Residuals and Jacobian for the spectra `rows`."""
             C = {**fixed, **{name: values[:, k] for k, name in enumerate(free)}}
             Rrs = self.forward(**C, obs=obs[rows])
-            return Rrs - Rrs_measured[rows], self.jacobian(free)
+            return Rrs - Rrs_measured[rows], self._jacobian(free)
 
-        values = np.tile(start, (N, 1)) # p₀ for every pixel, shape (N, 4): (1, 0.1, 1, 1)
+        values = np.tile(start, (N, 1))             # start values for every spectrum, (N, P)
         with np.errstate(all="ignore"):
-            res, J = model(values, np.arange(N)) # r = R_rs,model − R_rs,measured (N, 6);  J (N, 6, 4)
+            res, J = model(values, np.arange(N))    # residuals R_rs,model - R_rs,measured (N, L), Jacobian (N, L, P)
             cost = np.sum(weights * res**2, axis=1)
-        mu = np.full(N, 1e-3) # one damping factor μ per pixel
-        active = self._finite_rows(cost, J) # pixels still being fitted (non-finite start: nothing to fit, reported as NaN)
+        mu = np.full(N, 1e-3)                       # one damping factor mu per spectrum
+        active = self._finite_rows(cost, J)         # spectra still being fitted (non-finite start: reported as NaN)
         n_iter = np.zeros(N, dtype=int)
 
         for _ in range(max_iter):
@@ -446,10 +468,10 @@ class MiniWasi():
                 break
             n_iter[rows] += 1
 
-                        # Normal equations
-            WJ = J[rows] * weights[:, None]               # (n, L, P): row λ of J times w_λ, i.e. the matrix product W J with W = diag(w)
-            H = np.einsum('nlp,nlq->npq', WJ, J[rows])    # (n, P, P): JᵀWJ
-            g = np.einsum('nlp,nl->np', WJ, res[rows])    # (n, P): JᵀWr
+            # Normal equations
+            WJ = J[rows] * weights[:, None]               # (n, L, P): W J with W = diag(w)
+            H = np.einsum('nlp,nlq->npq', WJ, J[rows])    # (n, P, P): J^T W J
+            g = np.einsum('nlp,nl->np', WJ, res[rows])    # (n, P): J^T W r
 
             # Hold parameters fixed that sit on a bound and want to go further out
             # (row/column k of H set to 0, H_kk = 1, g_k = 0  ->  Δp_k = 0)
@@ -460,10 +482,9 @@ class MiniWasi():
                 g = g * free_mask
 
             # Damped step, clipped to the bounds
-            damping = mu[rows, None] * np.maximum(np.einsum('npp->np', H), 1e-30)    # (n, P): μ·H_kk, the diagonal of μ·diag(H)
-            step = self._safe_solve(H + damping[:, :, None] * identity, -g)          # solves (H + μ·diag(H)) Δp = -g,
-                                                                                     # i.e. (JᵀWJ + μ·diag(JᵀWJ)) Δp = -JᵀWr
-            new_values = np.clip(values[rows] + step, lower, upper)                  # p + Δp, kept inside the bounds
+            damping = mu[rows, None] * np.maximum(np.einsum('npp->np', H), 1e-30)    # (n, P): mu * H_kk
+            step = self._safe_solve(H + damping[:, :, None] * identity, -g)          # (H + mu diag(H)) dp = -g
+            new_values = np.clip(values[rows] + step, lower, upper)                  # p + dp, kept inside the bounds
 
             with np.errstate(all="ignore"):
                 new_res, new_J = model(new_values, rows)
@@ -553,7 +574,7 @@ class MiniWasi():
             stderr = np.sqrt(np.einsum('npp->np', cov))
         stderr[on_bound] = np.nan
         sums = []
-        for members in (["C_0", "C_1", "C_2", "C_3", "C_4", "C_5", "C_6"], ["C_x", "C_mie"]):
+        for members in (PHYTO, ["C_x", "C_mie"]):
             m = np.array([name in members for name in free], dtype=float)[None, :] * free_mask   # (N, P)
             with np.errstate(invalid="ignore"):
                 se = np.sqrt(np.einsum('np,npq,nq->n', m, cov, m))
